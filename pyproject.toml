@@ -21,6 +21,14 @@ classifiers = [
     "Topic :: Communications :: Usenet News",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "build",
+    "mypy",
+    "pytest",
+    "ruff",
+]
+
 [project.urls]
 Repository = "https://github.com/patrickjohnson3/modern-nntp"
 Issues = "https://github.com/patrickjohnson3/modern-nntp/issues"
