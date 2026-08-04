@@ -66,6 +66,16 @@ documentation before implementing the behavior.
 - Keep unrelated changes out of a patch. Update the design or protocol notes
   when a change alters a documented decision.
 
+## Repository hygiene
+
+- Preserve unrelated and pre-existing worktree changes. Do not use destructive
+  Git operations to discard changes you did not create.
+- Do not commit virtual environments, caches, build artifacts, credentials, or
+  transcripts captured from live servers. Test fixtures must contain only
+  synthetic, non-secret data.
+- Before committing, inspect `git status` and the staged diff; stage only files
+  that belong to the current change.
+
 ## Validation commands
 
 Run commands from the repository root in an environment with the development
