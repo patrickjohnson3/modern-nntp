@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modern-nntp"
+version = "0.0.0"
+description = "A small synchronous NNTP client implemented directly from the RFCs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Patrick Johnson" },
+]
+dependencies = []
+classifiers = [
+    "Development Status :: 1 - Planning",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Communications :: Usenet News",
+]
+
+[project.urls]
+Repository = "https://github.com/patrickjohnson3/modern-nntp"
+Issues = "https://github.com/patrickjohnson3/modern-nntp/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]

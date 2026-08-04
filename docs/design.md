@@ -1,0 +1,89 @@
+# Design notes
+
+## Goals
+
+The project will provide a small, synchronous Python client for ordinary NNTP
+reader and posting operations. Correct wire behavior, clear failure modes, and
+easy auditing against the RFCs matter more than matching historical APIs.
+
+The library will:
+
+- use blocking sockets and the Python standard library;
+- have zero runtime dependencies;
+- expose protocol results without hiding meaningful NNTP status information;
+- support secure connections and authentication without unsafe defaults; and
+- remain straightforward to test using recorded protocol transcripts and
+  local fake servers.
+
+## Non-goals
+
+The project will not provide an asynchronous API, emulate `nntplib`, implement
+an NNTP server, manage a local news spool, or become a general email/Netnews
+message framework. It will not add an extension mechanism before multiple real
+extensions demonstrate a common need.
+
+## Implementation shape
+
+Start with the smallest code that can maintain one session correctly. Keep the
+public client, response handling, and protocol exceptions close together until
+their boundaries are demonstrated by working behavior. Split modules only when
+they have distinct responsibilities and tests.
+
+The implementation should have one clear path for each of these operations:
+
+1. connect and validate the greeting;
+2. encode and send one command;
+3. read and validate one status line;
+4. read a multiline block when that command and status require it;
+5. upgrade the connection to TLS when requested;
+6. close the session cleanly or invalidate it after I/O failure.
+
+Protocol state belongs to the session. Selected group/article state and cached
+capabilities change only after a successful server response. Once framing is
+lost, the connection is unusable; the client should fail clearly instead of
+attempting to resynchronize the stream.
+
+## Data and API boundaries
+
+Wire handling is byte-oriented. Command syntax is ASCII, line limits are
+measured in octets, and multiline dot processing happens before data is
+returned to higher layers. Convenience text decoding may be added at a public
+boundary when its encoding and error behavior can be stated explicitly.
+
+Public operations should correspond to NNTP concepts rather than expose raw
+socket manipulation. At the same time, callers need access to the server's
+status code and message when these affect policy or recovery. Exceptions should
+distinguish local misuse, protocol violations, server rejection, and transport
+failure only as those distinctions become actionable.
+
+Connection ownership must be explicit. A client that opens a socket closes it,
+supports deterministic cleanup through a context manager, and remains safe to
+close more than once. Thread safety is not promised; callers may use separate
+clients in separate threads.
+
+## Security
+
+TLS uses `ssl.SSLContext` with certificate and hostname verification enabled by
+default. Authentication credentials are caller-provided, retained no longer
+than needed, and redacted from all representations and diagnostics. Changes in
+security state invalidate any protocol knowledge that RFC 4642 says must be
+rediscovered.
+
+## Testing
+
+Tests should drive the client with exact byte transcripts or a deterministic
+local fake server. Every command needs coverage for valid single-line and
+multiline replies as applicable, relevant 4xx and 5xx replies, malformed or
+oversized input, premature EOF, and state changes. Public network services are
+unsuitable for the test suite because their capabilities, policy, and content
+are not deterministic.
+
+Integration tests may cover TLS and authentication against a locally controlled
+server. They should remain separate from fast protocol-unit tests.
+
+## Decision rule
+
+When a feature creates a new abstraction, dependency, compatibility behavior,
+or public type, require a current use case first. Prefer a small direct
+implementation that can be replaced over a flexible design whose needs are
+only predicted.
