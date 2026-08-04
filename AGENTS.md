@@ -2,6 +2,15 @@
 
 These instructions apply to the entire repository.
 
+## Sources and precedence
+
+Before implementing behavior, read `docs/design.md`, `docs/protocol.md`, and
+the relevant RFC sections. The RFCs are authoritative for wire behavior,
+`docs/protocol.md` records the supported standards and interoperability
+decisions, `docs/design.md` records architectural decisions, and this file
+defines contributor workflow. If these sources conflict, reconcile the
+documentation before implementing the behavior.
+
 ## Project constraints
 
 - Implement a synchronous Python NNTP client. Do not add asynchronous APIs or
