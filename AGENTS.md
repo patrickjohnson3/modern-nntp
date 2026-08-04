@@ -48,12 +48,12 @@ documentation before implementing the behavior.
 
 ## Working practices
 
-- For every wire-level change, identify the relevant RFC number and section in
-  the test, nearby implementation comment, or change documentation. Always
-  check the RFC Editor's published errata. Cite line limits, framing rules,
-  state transitions, response interpretation, and security requirements where
-  they are enforced. Label behavior from obsolete or non-standard sources as
-  an interoperability exception and document why it is necessary.
+- For every wire-level change, identify the governing RFC section in the test,
+  implementation comment, protocol documentation, or change description.
+  Place citations near non-obvious limits, state transitions, framing rules,
+  interoperability exceptions, and security requirements. Always check the
+  RFC Editor's published errata. Label behavior from obsolete or non-standard
+  sources as an interoperability exception and document why it is necessary.
 - Treat bytes, line endings, response codes, multiline termination, and
   dot-stuffing as protocol concerns rather than incidental string handling.
 - Use deterministic transcript or local fake-server tests. Tests must not
