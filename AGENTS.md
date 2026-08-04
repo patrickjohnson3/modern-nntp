@@ -27,11 +27,12 @@ documentation before implementing the behavior.
   requires an explicit metadata and documentation change.
 - Add abstractions only when current behavior needs them. Avoid framework-like
   layers, speculative extension systems, and broad compatibility shims.
-- Treat names documented or exported from `nntp` as public API. Every new
-  public name must serve a current use case and have documentation and tests;
-  keep implementation helpers private. Do not add compatibility aliases or
-  mirror historical `nntplib` names without a concrete interoperability need.
-  Update documentation and tests with every public API change.
+- Treat names documented as public or exported from the package's documented
+  public modules as public API. Every new public name must serve a current use
+  case and have documentation and tests; keep implementation helpers private.
+  Do not add compatibility aliases or mirror historical `nntplib` names
+  without a concrete interoperability need. Update documentation and tests
+  with every public API change.
 
 ## Protocol safety invariants
 
