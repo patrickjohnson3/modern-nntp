@@ -35,9 +35,26 @@ documentation before implementing the behavior.
 - Keep unrelated changes out of a patch. Update the design or protocol notes
   when a change alters a documented decision.
 
+## Validation commands
+
+Run commands from the repository root in an environment with the development
+extras installed (`python -m pip install -e ".[dev]"`). The canonical checks
+are:
+
+```console
+python -m ruff check .
+python -m mypy src
+python -m pytest
+python -m build
+```
+
+Run Ruff and mypy for every code change. Run pytest once the test suite exists,
+and run the build for packaging or distribution changes. All applicable checks
+must pass; if a check cannot run, record the reason in the handoff.
+
 ## Before committing
 
-- Run the project's configured tests and checks once they exist.
+- Run the applicable validation commands above.
 - Confirm that no runtime dependency or asynchronous code was introduced.
 - Confirm that user-visible behavior is documented and backed by an RFC or an
   explicitly documented interoperability decision.
