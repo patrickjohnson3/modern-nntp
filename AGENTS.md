@@ -93,6 +93,13 @@ Run Ruff and mypy for every code change. Run pytest once the test suite exists,
 and run the build for packaging or distribution changes. All applicable checks
 must pass; if a check cannot run, record the reason in the handoff.
 
+## Maintaining this guidance
+
+Keep this file limited to enforceable contributor rules and short summaries of
+critical invariants. Put protocol explanations in `docs/protocol.md` and design
+rationale in `docs/design.md`, then link to those sources instead of copying
+them here. Update the authoritative document and any affected link together.
+
 ## Before committing
 
 - Run the applicable validation commands above.
