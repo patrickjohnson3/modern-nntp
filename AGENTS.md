@@ -103,7 +103,4 @@ them here. Update the authoritative document and any affected link together.
 
 ## Before committing
 
-- Run the applicable validation commands above.
-- Confirm that no runtime dependency or asynchronous code was introduced.
-- Confirm that user-visible behavior is documented and backed by an RFC or an
-  explicitly documented interoperability decision.
+Inspect the staged diff and run all applicable canonical checks above.

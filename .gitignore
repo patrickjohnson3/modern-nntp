@@ -16,6 +16,7 @@ dist/
 
 # Coverage output
 .coverage
+.coverage.*
 htmlcov/
 
 # Editors and operating systems
