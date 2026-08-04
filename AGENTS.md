@@ -18,6 +18,10 @@ documentation before implementing the behavior.
 - Derive protocol behavior from the RFCs listed in `docs/protocol.md`. Do not
   port, copy, or use CPython's former `nntplib` as the design authority.
 - Keep the runtime dependency list empty. Prefer the Python standard library.
+- Keep production code and tests compatible with every Python version allowed
+  by `project.requires-python` in `pyproject.toml`. Do not use syntax or
+  standard-library APIs newer than the declared minimum. Raising that minimum
+  requires an explicit metadata and documentation change.
 - Add abstractions only when current behavior needs them. Avoid framework-like
   layers, speculative extension systems, and broad compatibility shims.
 - Keep public API surface area small and intentional.
