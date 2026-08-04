@@ -17,7 +17,10 @@ documentation before implementing the behavior.
   an async compatibility layer.
 - Derive protocol behavior from the RFCs listed in `docs/protocol.md`. Do not
   port, copy, or use CPython's former `nntplib` as the design authority.
-- Keep the runtime dependency list empty. Prefer the Python standard library.
+- Keep `project.dependencies` empty and prefer the Python standard library for
+  production code. Build-system requirements and optional development tools
+  are not runtime dependencies. Add a development tool only for a demonstrated
+  check or workflow, and configure that tool in the same change.
 - Keep production code and tests compatible with every Python version allowed
   by `project.requires-python` in `pyproject.toml`. Do not use syntax or
   standard-library APIs newer than the declared minimum. Raising that minimum
