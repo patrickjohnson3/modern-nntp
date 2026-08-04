@@ -22,6 +22,18 @@ documentation before implementing the behavior.
   layers, speculative extension systems, and broad compatibility shims.
 - Keep public API surface area small and intentional.
 
+## Protocol safety invariants
+
+- Enable certificate and hostname verification for TLS by default. Sending
+  credentials on plaintext connections requires an explicit caller choice.
+- Never include authentication secrets in logs, exceptions, representations,
+  fixtures, or captured transcripts.
+- Change selected group, selected article, and cached capability state only
+  after the server confirms the change. Rediscover capabilities after
+  `STARTTLS`, authentication, or `MODE READER` when required by the RFCs.
+- Treat framing loss, premature EOF, and failed TLS negotiation as fatal to the
+  connection. Do not attempt to resynchronize or reuse that byte stream.
+
 ## Working practices
 
 - Read the relevant RFC sections before changing wire-level behavior, and cite
