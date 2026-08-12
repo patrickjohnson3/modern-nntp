@@ -41,8 +41,9 @@ digit describes the broad outcome:
 - `1`: information;
 - `2`: command completed;
 - `3`: command accepted so far and more input is required;
-- `4`: temporary failure; and
-- `5`: permanent failure.
+- `4`: the command was syntactically correct but failed; and
+- `5`: the command was unknown, unsupported, unavailable, or had a syntax
+  error.
 
 Some successful responses are followed by multiline data. The data ends with
 a line containing a single period. A period at the beginning of an actual data
