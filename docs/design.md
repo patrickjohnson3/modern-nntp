@@ -50,6 +50,16 @@ measured in octets, and multiline dot processing happens before data is
 returned to higher layers. Convenience text decoding may be added at a public
 boundary when its encoding and error behavior can be stated explicitly.
 
+Overview field order is explicit input to overview parsing and is not cached:
+RFC 3977 permits `LIST OVERVIEW.FMT` to return different results within one
+session. Callers can therefore choose when to rediscover it without hidden
+stale state. Overview records are accumulated eagerly into an immutable tuple,
+but each logical multiline line is parsed as it arrives so the complete raw
+block is not also retained. Memory use remains proportional to the requested
+records plus the longest wire line; callers should use bounded ranges when
+response size matters. A public streaming API is deferred until a use case
+justifies its connection-lifetime and partial-consumption semantics.
+
 Public operations should correspond to NNTP concepts rather than expose raw
 socket manipulation. At the same time, callers need access to the server's
 status code and message when these affect policy or recovery. Exceptions should

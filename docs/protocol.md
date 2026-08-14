@@ -64,6 +64,31 @@ selection that the server did not confirm. Status codes are interpreted in the
 context of the command, because the presence and format of following data are
 command-specific.
 
+## Overview data
+
+RFC 3977 standardizes `OVER` and `LIST OVERVIEW.FMT`; the older `XOVER`
+command from RFC 2980 is not used as a fallback. The `OVER` capability
+advertises both modern commands, while the `LIST` capability independently
+lists `OVERVIEW.FMT` among the available `LIST` variants. Capability discovery
+is advisory for clients: a server must not require a prior `CAPABILITIES`
+command before accepting an advertised operation.
+
+Overview records are interpreted using a recently obtained `LIST
+OVERVIEW.FMT` response rather than a fixed local field order. The response's
+first seven entries are the five mandatory headers followed by `:bytes` and
+`:lines`; RFC 3977 explicitly permits the legacy spellings `Bytes:` and
+`Lines:` in this format response. [Verified RFC 3977 erratum
+1932](https://www.rfc-editor.org/errata/eid1932) clarifies that all seven
+corresponding fields are mandatory in each `OVER` record. Additional
+advertised fields retain their order and exact byte spelling.
+
+Numeric and range forms of `OVER` require a selected group. A range with no
+existing articles is represented by status 423, not by an empty successful
+224 data block. Header-derived overview values remain bytes because RFC 3977
+requires clients to accept values that are not UTF-8. Article numbers and the
+two mandatory decimal metadata values are converted to integers only after
+their wire syntax has been validated.
+
 `STARTTLS` upgrades the existing connection as specified by RFC 4642. After a
 successful upgrade, knowledge obtained from the plaintext session must be
 discarded and capabilities discovered again. Authentication secrets must not

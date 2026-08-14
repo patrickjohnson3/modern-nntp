@@ -1,6 +1,7 @@
 """Blocking NNTP connection handling."""
 
 import socket
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import TracebackType
 
@@ -14,6 +15,7 @@ from ._response import (
 _DEFAULT_PORT = 119
 _MAX_COMMAND_LINE_OCTETS = 512
 _MAX_COMMAND_ARGUMENTS_OCTETS = 497
+_MAX_ARTICLE_NUMBER = 2_147_483_647
 
 
 class ProtocolError(Exception):
@@ -46,6 +48,28 @@ class GroupSelection:
     estimated_count: int
     low: int
     high: int
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewFormat:
+    """The field order advertised by ``LIST OVERVIEW.FMT``."""
+
+    fields: tuple[bytes, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewRecord:
+    """One article's overview data."""
+
+    article_number: int
+    subject: bytes
+    from_: bytes
+    date: bytes
+    message_id: bytes
+    references: bytes
+    byte_count: int
+    line_count: int
+    additional: tuple[tuple[bytes, bytes], ...]
 
 
 class Connection:
@@ -125,6 +149,84 @@ class Connection:
 
         self.selected_group = selection
         return response, selection
+
+    def list_overview_format(
+        self,
+    ) -> tuple[StatusResponse, OverviewFormat | None]:
+        """Request the server's current overview field order."""
+        response = self.command("LIST", "OVERVIEW.FMT")
+        if response.code != 215:
+            return response, None
+
+        body = self.read_multiline()
+        return response, _parse_overview_format(body)
+
+    def overview(
+        self,
+        target: int | tuple[int, int | None],
+        overview_format: OverviewFormat,
+    ) -> tuple[StatusResponse, tuple[OverviewRecord, ...]]:
+        """Request overview records for one article or an article range."""
+        if self._socket is None:
+            raise ConnectionError("connection is closed")
+        if self.selected_group is None:
+            raise ValueError("no newsgroup is selected")
+        if not isinstance(overview_format, OverviewFormat):
+            raise TypeError("overview format must be OverviewFormat")
+
+        argument = _format_overview_target(target)
+        response = self.command("OVER", argument)
+        if response.code != 224:
+            # RFC 3977 section 8.3.2: 412 confirms that the server no longer
+            # has a valid selected group, even if local state said otherwise.
+            if response.code == 412:
+                self.selected_group = None
+            return response, ()
+
+        sock = self._socket
+        if sock is None:  # pragma: no cover - a 224 response cannot close it.
+            raise ConnectionError("connection is closed")
+
+        records: list[OverviewRecord] = []
+        previous_number: int | None = None
+        parse_error: ProtocolError | None = None
+        try:
+            # RFC 3977 section 8.3 permits large ranges. Parse each logical
+            # line as it arrives so the raw block is not buffered as well as
+            # the returned records. Framing is still consumed after a bad
+            # record so a semantic error does not desynchronize the stream.
+            for line in _iter_multiline_lines(sock):
+                if parse_error is not None:
+                    continue
+                try:
+                    record = _parse_overview_record(line, overview_format)
+                    if not _overview_target_contains(argument, record.article_number):
+                        raise ProtocolError(
+                            "overview record article number is outside the request"
+                        )
+                    if (
+                        previous_number is not None
+                        and record.article_number <= previous_number
+                    ):
+                        raise ProtocolError(
+                            "overview records are not in increasing article order"
+                        )
+                except ProtocolError as exc:
+                    parse_error = exc
+                else:
+                    records.append(record)
+                    previous_number = record.article_number
+        except BaseException:
+            self.close()
+            raise
+
+        if parse_error is not None:
+            raise parse_error
+        if not records:
+            # A numeric range with no articles requires 423, not an empty
+            # successful block (RFC 3977 section 8.3.2).
+            raise ProtocolError("successful OVER response contains no records")
+        return response, tuple(records)
 
     def read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
@@ -339,6 +441,148 @@ def _parse_group_selection(remainder: bytes) -> GroupSelection:
     )
 
 
+def _parse_overview_format(body: bytes) -> OverviewFormat:
+    # RFC 3977 sections 8.4 and 9.6 fix the first seven entries and define
+    # the grammar for subsequent header and metadata fields.
+    fields = () if not body else tuple(body[:-2].split(b"\r\n"))
+    if len(fields) < 7:
+        raise ProtocolError("overview format is missing mandatory fields")
+
+    normalized = tuple(field.lower() for field in fields[:7])
+    if normalized[:5] != (
+        b"subject:",
+        b"from:",
+        b"date:",
+        b"message-id:",
+        b"references:",
+    ):
+        raise ProtocolError("overview format has invalid mandatory headers")
+    if normalized[5:] not in (
+        (b":bytes", b":lines"),
+        (b"bytes:", b"lines:"),
+    ):
+        raise ProtocolError("overview format has invalid mandatory metadata")
+
+    if any(not _is_overview_additional_field(field) for field in fields[7:]):
+        raise ProtocolError("overview format has an invalid additional field")
+    return OverviewFormat(fields)
+
+
+def _parse_overview_record(
+    line: bytes, overview_format: OverviewFormat
+) -> OverviewRecord:
+    # RFC 3977 section 8.3 and verified erratum 1932 require all seven
+    # mandatory values. Only trailing advertised additional values may be
+    # omitted from the wire representation.
+    expected_values = len(overview_format.fields) + 1
+    values = line.split(b"\t", expected_values)
+    if len(values) < 8:
+        raise ProtocolError("overview record is missing mandatory fields")
+    if len(values) > expected_values:
+        raise ProtocolError("overview record has more fields than advertised")
+    values.extend([b""] * (expected_values - len(values)))
+
+    article_number = _parse_overview_article_number(values[0])
+    byte_count = _parse_overview_count(values[6], b":bytes")
+    line_count = _parse_overview_count(values[7], b":lines")
+
+    additional = tuple(zip(overview_format.fields[7:], values[8:]))
+    if any(
+        not _is_overview_additional_value(descriptor, value)
+        for descriptor, value in additional
+    ):
+        raise ProtocolError("overview record has an invalid additional field value")
+
+    return OverviewRecord(
+        article_number=article_number,
+        subject=values[1],
+        from_=values[2],
+        date=values[3],
+        message_id=values[4],
+        references=values[5],
+        byte_count=byte_count,
+        line_count=line_count,
+        additional=additional,
+    )
+
+
+def _parse_overview_article_number(value: bytes) -> int:
+    number = _parse_article_number(value)
+    if not 1 <= number <= _MAX_ARTICLE_NUMBER:
+        raise ProtocolError("overview article number is out of range")
+    return number
+
+
+def _parse_overview_count(value: bytes, name: bytes) -> int:
+    if not value or not all(0x30 <= octet <= 0x39 for octet in value):
+        raise ProtocolError(f"overview {name.decode()} value is not a decimal integer")
+    try:
+        return int(value)
+    except ValueError:
+        # Python may impose an implementation limit on decimal conversion.
+        raise ProtocolError(f"overview {name.decode()} value is too large") from None
+
+
+def _is_overview_additional_field(value: bytes) -> bool:
+    if value.startswith(b":"):
+        return _is_metadata_name(value)
+    return value.lower().endswith(b":full") and _is_header_name(value[:-5])
+
+
+def _is_overview_additional_value(descriptor: bytes, value: bytes) -> bool:
+    if not value:
+        return True
+    if descriptor.startswith(b":"):
+        prefix = descriptor + b" "
+    else:
+        prefix = descriptor[:-5] + b": "
+    return value[: len(prefix)].lower() == prefix.lower()
+
+
+def _is_header_name(value: bytes) -> bool:
+    return bool(value) and all(
+        0x21 <= octet <= 0x39 or 0x3B <= octet <= 0x7E for octet in value
+    )
+
+
+def _is_metadata_name(value: bytes) -> bool:
+    return value.startswith(b":") and _is_header_name(value[1:])
+
+
+def _format_overview_target(target: int | tuple[int, int | None]) -> str:
+    if isinstance(target, int) and not isinstance(target, bool):
+        return str(_validate_requested_article_number(target))
+    if not isinstance(target, tuple) or len(target) != 2:
+        raise TypeError(
+            "overview target must be an article number or a two-item range"
+        )
+
+    first, last = target
+    first = _validate_requested_article_number(first)
+    if last is None:
+        return f"{first}-"
+    last = _validate_requested_article_number(last)
+    return f"{first}-{last}"
+
+
+def _validate_requested_article_number(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("article number must be int")
+    if not 1 <= value <= _MAX_ARTICLE_NUMBER:
+        raise ValueError("article number must be between 1 and 2147483647")
+    return int(value)
+
+
+def _overview_target_contains(target: str, article_number: int) -> bool:
+    first_octets, separator, last_octets = target.partition("-")
+    first = int(first_octets)
+    if not separator:
+        return article_number == first
+    return article_number >= first and (
+        not last_octets or article_number <= int(last_octets)
+    )
+
+
 def _parse_article_number(value: bytes) -> int:
     if not 1 <= len(value) <= 16 or not all(
         0x30 <= octet <= 0x39 for octet in value
@@ -405,6 +649,13 @@ def _receive_multiline_body(sock: socket.socket) -> bytes:
     # RFC 3977 section 3.1.1 defines dot-stuffing and the exact terminator,
     # and explicitly places no generic length limit on multiline data lines.
     body = bytearray()
+    for content in _iter_multiline_lines(sock):
+        body.extend(content)
+        body.extend(b"\r\n")
+    return bytes(body)
+
+
+def _iter_multiline_lines(sock: socket.socket) -> Iterator[bytes]:
     while True:
         line = _read_line(sock)
         if not line.endswith(b"\r\n"):
@@ -414,10 +665,10 @@ def _receive_multiline_body(sock: socket.socket) -> bytes:
         if b"\x00" in content or b"\r" in content or b"\n" in content:
             raise ProtocolError("multiline data line contains a forbidden octet")
         if line == b".\r\n":
-            return bytes(body)
-        if line.startswith(b"."):
-            line = line[1:]
-        body.extend(line)
+            return
+        if content.startswith(b"."):
+            content = content[1:]
+        yield content
 
 
 def _read_line(sock: socket.socket, max_octets: int | None = None) -> bytes:

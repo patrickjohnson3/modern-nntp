@@ -9,6 +9,8 @@ from nntp._connection import (
     Connection,
     GreetingRejected,
     GroupSelection,
+    OverviewFormat,
+    OverviewRecord,
     ProtocolError,
     connect,
 )
@@ -53,6 +55,19 @@ def begin_multiline(
     connection = connect("news.example")
     assert connection.command("XBLOCK") == StatusResponse(190, b"data follows")
     return connection
+
+
+OVERVIEW_FIELDS = (
+    b"Subject:",
+    b"From:",
+    b"Date:",
+    b"Message-ID:",
+    b"References:",
+    b":bytes",
+    b":lines",
+)
+OVERVIEW_FORMAT = OverviewFormat(OVERVIEW_FIELDS)
+OVERVIEW_FORMAT_BODY = b"\r\n".join(OVERVIEW_FIELDS) + b"\r\n"
 
 
 @pytest.mark.parametrize(
@@ -1467,3 +1482,586 @@ def test_connection_close_clears_selected_group(
     connection.close()
 
     assert connection.selected_group is None
+
+
+def test_capabilities_preserves_overview_advertisements_for_feature_checks(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"VERSION 2\r\n"
+        b"READER\r\n"
+        b"LIST ACTIVE OVERVIEW.FMT\r\n"
+        b"OVER MSGID\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, capabilities = connection.capabilities()
+
+    assert capabilities[b"OVER"] == (b"MSGID",)
+    assert b"OVERVIEW.FMT" in capabilities[b"LIST"]
+    connection.close()
+
+
+def test_list_overview_format_discovers_required_and_additional_fields(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    fields = OVERVIEW_FIELDS + (b"Xref:full", b":x-score")
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 Overview format follows\r\n"
+        + b"\r\n".join(fields)
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    response, overview_format = connection.list_overview_format()
+
+    assert response == StatusResponse(215, b"Overview format follows")
+    assert overview_format == OverviewFormat(fields)
+    assert_received(server, b"LIST OVERVIEW.FMT\r\n")
+    connection.close()
+
+
+def test_list_overview_format_accepts_case_and_legacy_metadata_names(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    fields = (
+        b"subject:",
+        b"FROM:",
+        b"Date:",
+        b"message-id:",
+        b"References:",
+        b"Bytes:",
+        b"Lines:",
+        b"Xref:FULL",
+    )
+    server.sendall(
+        b"200 server ready\r\n215 format follows\r\n"
+        + b"\r\n".join(fields)
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, overview_format = connection.list_overview_format()
+
+    assert overview_format == OverviewFormat(fields)
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"Subject:\r\nFrom:\r\n", "missing mandatory fields"),
+        (
+            (
+                b"From:\r\nSubject:\r\nDate:\r\nMessage-ID:\r\n"
+                b"References:\r\n:bytes\r\n:lines\r\n"
+            ),
+            "invalid mandatory headers",
+        ),
+        (
+            (
+                b"Subject:\r\nFrom:\r\nDate:\r\nMessage-ID:\r\n"
+                b"References:\r\n:bytes\r\nLines:\r\n"
+            ),
+            "invalid mandatory metadata",
+        ),
+        (
+            OVERVIEW_FORMAT_BODY + b"Xref:\r\n",
+            "invalid additional field",
+        ),
+        (
+            OVERVIEW_FORMAT_BODY + b":bad:name\r\n",
+            "invalid additional field",
+        ),
+    ],
+)
+def test_list_overview_format_rejects_malformed_format_after_consuming_body(
+    socket_pair: tuple[socket.socket, socket.socket], body: bytes, message: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 format follows\r\n"
+        + body
+        + b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.list_overview_format()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
+    connection.close()
+
+
+def test_list_overview_format_returns_rejection_without_reading_a_body(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"503 overview database unavailable\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    response, overview_format = connection.list_overview_format()
+
+    assert response == StatusResponse(503, b"overview database unavailable")
+    assert overview_format is None
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
+    connection.close()
+
+
+def test_list_overview_format_is_discovered_afresh_on_each_call(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 first format\r\n"
+        + OVERVIEW_FORMAT_BODY
+        + b".\r\n"
+        b"215 changed format\r\n"
+        + OVERVIEW_FORMAT_BODY
+        + b"Xref:full\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    _first_response, first = connection.list_overview_format()
+    _second_response, second = connection.list_overview_format()
+
+    assert first == OVERVIEW_FORMAT
+    assert second == OverviewFormat(OVERVIEW_FIELDS + (b"Xref:full",))
+    assert_received(server, b"LIST OVERVIEW.FMT\r\nLIST OVERVIEW.FMT\r\n")
+    connection.close()
+
+
+def test_overview_discovers_format_then_parses_multiple_range_records(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    fields = OVERVIEW_FIELDS + (b"Xref:full", b":x-score")
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 12 example.group\r\n"
+        b"215 format follows\r\n"
+        + b"\r\n".join(fields)
+        + b"\r\n.\r\n"
+        b"224 overview follows\r\n"
+        b"10\tFirst subject\tAlice <alice@example>\t1 Jan 2026 00:00:00 +0000\t"
+        b"<first@example>\t\t123\t4\tXref: news.example example.group:10\t"
+        b":x-score 9\r\n"
+        b"12\tRe: First subject\tBob <bob@example>\t2 Jan 2026 00:00:00 +0000\t"
+        b"<second@example>\t<first@example>\t456\t8\t"
+        b"Xref: news.example example.group:12\t:x-score 7\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    _format_response, overview_format = connection.list_overview_format()
+    assert overview_format is not None
+
+    response, records = connection.overview((10, 12), overview_format)
+
+    assert response == StatusResponse(224, b"overview follows")
+    assert records == (
+        OverviewRecord(
+            article_number=10,
+            subject=b"First subject",
+            from_=b"Alice <alice@example>",
+            date=b"1 Jan 2026 00:00:00 +0000",
+            message_id=b"<first@example>",
+            references=b"",
+            byte_count=123,
+            line_count=4,
+            additional=(
+                (b"Xref:full", b"Xref: news.example example.group:10"),
+                (b":x-score", b":x-score 9"),
+            ),
+        ),
+        OverviewRecord(
+            article_number=12,
+            subject=b"Re: First subject",
+            from_=b"Bob <bob@example>",
+            date=b"2 Jan 2026 00:00:00 +0000",
+            message_id=b"<second@example>",
+            references=b"<first@example>",
+            byte_count=456,
+            line_count=8,
+            additional=(
+                (b"Xref:full", b"Xref: news.example example.group:12"),
+                (b":x-score", b":x-score 7"),
+            ),
+        ),
+    )
+    assert_received(
+        server,
+        b"GROUP example.group\r\nLIST OVERVIEW.FMT\r\nOVER 10-12\r\n",
+    )
+    connection.close()
+
+
+def test_overview_sends_single_article_number(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"42\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, records = connection.overview(42, OVERVIEW_FORMAT)
+
+    assert records[0].article_number == 42
+    assert_received(server, b"GROUP example.group\r\nOVER 42\r\n")
+    connection.close()
+
+
+def test_overview_sends_open_ended_range(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"42\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, records = connection.overview((42, None), OVERVIEW_FORMAT)
+
+    assert records[0].article_number == 42
+    assert_received(server, b"GROUP example.group\r\nOVER 42-\r\n")
+    connection.close()
+
+
+def test_overview_pads_omitted_trailing_additional_fields(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    overview_format = OverviewFormat(
+        OVERVIEW_FIELDS + (b"Xref:full", b":x-score")
+    )
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"1\t\t\t\t\t\t0\t0\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, records = connection.overview(1, overview_format)
+
+    assert records == (
+        OverviewRecord(
+            article_number=1,
+            subject=b"",
+            from_=b"",
+            date=b"",
+            message_id=b"",
+            references=b"",
+            byte_count=0,
+            line_count=0,
+            additional=((b"Xref:full", b""), (b":x-score", b"")),
+        ),
+    )
+    connection.close()
+
+
+def test_overview_preserves_legacy_encoded_and_legal_control_octets(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    subject = b"legacy-\xff-\x7f-\x01"
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"1\t"
+        + subject
+        + b"\tFrom\tDate\t<id@example>\t\t10\t1\r\n.\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, records = connection.overview(1, OVERVIEW_FORMAT)
+
+    assert records[0].subject == subject
+    with pytest.raises(UnicodeDecodeError):
+        records[0].subject.decode("utf-8")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [0, 2_147_483_648, True, "1", (1,), (1, 2, 3), (1, "2"), (-1, None)],
+)
+def test_overview_rejects_invalid_target_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket], target: object
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises((TypeError, ValueError), match="article|target|range"):
+        connection.overview(target, OVERVIEW_FORMAT)  # type: ignore[arg-type]
+
+    assert connection.command("DATE").code == 111
+    assert connection.selected_group is not None
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
+    connection.close()
+
+
+def test_overview_requires_a_selected_group_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ValueError, match="no newsgroup is selected"):
+        connection.overview(1, OVERVIEW_FORMAT)
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("record", "message"),
+    [
+        (
+            b"1\tSubject\tFrom\tDate\t<id@example>\tReferences\t10",
+            "missing mandatory fields",
+        ),
+        (
+            b"not-a-number\tSubject\tFrom\tDate\t<id@example>\t\t10\t1",
+            "article number has invalid syntax",
+        ),
+        (
+            b"2147483648\tSubject\tFrom\tDate\t<id@example>\t\t10\t1",
+            "article number is out of range",
+        ),
+        (
+            b"1\tSubject\tFrom\tDate\t<id@example>\t\tten\t1",
+            ":bytes value is not a decimal integer",
+        ),
+        (
+            b"1\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\textra",
+            "more fields than advertised",
+        ),
+    ],
+)
+def test_overview_rejects_malformed_record_after_consuming_block(
+    socket_pair: tuple[socket.socket, socket.socket], record: bytes, message: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"224 overview follows\r\n"
+        + record
+        + b"\r\n.\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.overview(1, OVERVIEW_FORMAT)
+
+    assert connection.command("DATE").code == 111
+    assert connection.selected_group is not None
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nOVER 1\r\nDATE\r\n")
+    connection.close()
+
+
+def test_overview_rejects_additional_value_that_does_not_match_format(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    overview_format = OverviewFormat(OVERVIEW_FIELDS + (b"Xref:full",))
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"1\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\t"
+        b"Path: not-an-xref\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="invalid additional field value"):
+        connection.overview(1, overview_format)
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("target", "records", "message"),
+    [
+        (
+            (10, 12),
+            b"13\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n",
+            "outside the request",
+        ),
+        (
+            (10, 12),
+            (
+                b"11\tSubject\tFrom\tDate\t<a@example>\t\t10\t1\r\n"
+                b"10\tSubject\tFrom\tDate\t<b@example>\t\t10\t1\r\n"
+            ),
+            "not in increasing article order",
+        ),
+    ],
+)
+def test_overview_rejects_records_inconsistent_with_requested_range(
+    socket_pair: tuple[socket.socket, socket.socket],
+    target: tuple[int, int | None],
+    records: bytes,
+    message: str,
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 12 example.group\r\n"
+        b"224 overview follows\r\n"
+        + records
+        + b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.overview(target, OVERVIEW_FORMAT)
+
+    connection.close()
+
+
+def test_overview_represents_protocol_valid_empty_range_with_423_rejection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"423 no articles in that range\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    selected = connection.selected_group
+
+    response, records = connection.overview((99, 100), OVERVIEW_FORMAT)
+
+    assert response == StatusResponse(423, b"no articles in that range")
+    assert records == ()
+    assert connection.selected_group == selected
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nOVER 99-100\r\nDATE\r\n")
+    connection.close()
+
+
+def test_overview_rejects_empty_success_block_without_losing_framing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"224 overview follows\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="contains no records"):
+        connection.overview((99, 100), OVERVIEW_FORMAT)
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_overview_412_clears_stale_group_but_keeps_connection_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"412 no newsgroup selected\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, records = connection.overview(1, OVERVIEW_FORMAT)
+
+    assert response == StatusResponse(412, b"no newsgroup selected")
+    assert records == ()
+    assert connection.selected_group is None
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_overview_multiline_framing_failure_invalidates_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"1\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.overview(1, OVERVIEW_FORMAT)
+
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.overview(1, OVERVIEW_FORMAT)
+    assert_received(server, b"GROUP example.group\r\nOVER 1\r\n")
