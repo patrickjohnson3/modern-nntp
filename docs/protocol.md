@@ -123,6 +123,45 @@ Authentication secrets must not be sent over an unprotected connection unless
 the caller has made that choice explicitly. Secrets must never appear in
 diagnostics or logs.
 
+## AUTHINFO USER/PASS
+
+RFC 4643 Sections 2.2 and 2.3 define the non-pipelineable `AUTHINFO USER` /
+`AUTHINFO PASS` exchange. A `281` response to `USER` completes authentication
+without a password. Only `381` requests the immediately following `PASS`;
+every other response ends the attempt, and `PASS` itself must not receive
+`381`. Complete 4xx/5xx rejections are returned without invalidating an
+otherwise usable session, except for the generic closing status 400. Status
+480 is expressly prohibited for AUTHINFO, and an impossible continuation or
+success status is treated as a protocol violation.
+
+Verified RFC 4643 [erratum
+1787](https://www.rfc-editor.org/errata/eid1787) corrects the baseline
+credential grammar to `CTRL / %x21-FF`. Accordingly, generated usernames and
+passwords may contain the protocol's legal control octets and DEL but may not
+contain NUL, tab, CR, LF, or space. The optional, ambiguous server extension
+for whitespace credentials is deliberately unsupported. Credentials are
+accepted as `str`, encoded as UTF-8 without canonicalization, rejected if
+empty or if they contain a UTF-8 byte-order mark, and bounded by RFC 3977's
+command argument and line limits before either command is written.
+
+Cleartext USER/PASS is protected by TLS by default. Plaintext use requires the
+explicit keyword-only `allow_insecure=True` override; capability advertisement
+alone does not weaken that policy. The generic command method reserves the
+`AUTHINFO` keyword so it cannot bypass this check or the credential-redaction
+rules. After success, the connection rejects another authentication attempt
+and, as required by RFC 4642, does not permit a later STARTTLS upgrade.
+USER/PASS does not itself install a security layer or reset selected
+group/current article state. Capabilities are not cached, so callers must issue
+`CAPABILITIES` again before relying on pre-authentication knowledge that RFC
+4643 says may have changed.
+
+The returned status retains only the response code. AUTHINFO trailing
+commentary is discarded because a non-conforming server could echo a username
+or password into it. Credentials are never retained on the connection. Python
+strings and the temporary encoded command bytes are immutable and cannot be
+securely erased, so callers should avoid retaining credentials longer than
+their own policy requires.
+
 ## Article data
 
 Transport framing and article syntax are separate concerns. RFC 3977 defines

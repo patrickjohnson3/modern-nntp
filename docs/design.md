@@ -36,7 +36,8 @@ The implementation should have one clear path for each of these operations:
 3. read and validate one status line;
 4. read a multiline block when that command and status require it;
 5. upgrade the connection to TLS when requested;
-6. close the session cleanly or invalidate it after I/O failure.
+6. authenticate directly with `AUTHINFO USER` / `AUTHINFO PASS`; and
+7. close the session cleanly or invalidate it after I/O failure.
 
 Protocol state belongs to the session. Selected group/article state and cached
 capabilities change only after a successful server response. Once framing is
@@ -105,7 +106,16 @@ server accepts the upgrade, any negotiation failure closes the connection, and
 a successful negotiation clears selected group/article state. Capabilities and
 overview formats remain uncached, so callers choose when to rediscover them.
 Authentication credentials are caller-provided, retained no longer than
-needed, and redacted from all representations and diagnostics.
+needed, and redacted from all representations and diagnostics. USER/PASS uses
+a direct method rather than an authentication-provider abstraction. It
+requires TLS unless the caller supplies an explicit keyword-only insecure
+override, tracks only whether authentication has succeeded, and preserves
+selected group/article state because this mechanism installs no protocol
+security layer. Authentication response commentary is discarded so a server
+cannot echo credentials through a returned value. The immutable caller
+strings and temporary encoded command lines cannot be securely erased in
+Python; the connection does not retain either credential after the method
+returns.
 
 ## Testing
 

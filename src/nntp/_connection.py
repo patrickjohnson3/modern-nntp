@@ -154,6 +154,7 @@ class Connection:
         self._article_content: ArticleContent | None = None
         self._host = host
         self._tls_active = False
+        self._authenticated = False
         self.greeting = greeting
         self.selected_group: GroupSelection | None = None
         self.current_article: ArticleIdentity | None = None
@@ -163,26 +164,61 @@ class Connection:
         """Whether the initial greeting permits posting."""
         return self.greeting.code == 200
 
+    @property
+    def authenticated(self) -> bool:
+        """Whether AUTHINFO authentication has succeeded in this session."""
+        return self._authenticated
+
     def command(self, keyword: str, *arguments: str) -> StatusResponse:
         """Send one command and receive its initial response line."""
-        command_line = _encode_command(keyword, arguments)
-        sock = self._socket
-        if sock is None:
+        if isinstance(keyword, str) and keyword.upper() == "AUTHINFO":
+            raise ValueError("AUTHINFO must be sent with authenticate()")
+        return self._send_command_line(_encode_command(keyword, arguments))
+
+    def authenticate(
+        self,
+        username: str,
+        password: str,
+        *,
+        allow_insecure: bool = False,
+    ) -> StatusResponse:
+        """Authenticate with AUTHINFO USER/PASS, requiring TLS by default."""
+        if self._socket is None:
             raise ConnectionError("connection is closed")
-        if self._article_content is not None:
-            raise RuntimeError("article content has not been fully consumed")
+        if self._authenticated:
+            # RFC 4643 section 2.2 prohibits another AUTHINFO command after
+            # successful authentication in the same session.
+            raise RuntimeError("connection is already authenticated")
+        if not isinstance(allow_insecure, bool):
+            raise TypeError("allow_insecure must be bool")
+        if not self._tls_active and not allow_insecure:
+            raise RuntimeError(
+                "authentication requires TLS unless allow_insecure=True"
+            )
+        if not isinstance(username, str):
+            raise TypeError("username must be str")
+        if not isinstance(password, str):
+            raise TypeError("password must be str")
 
-        try:
-            sock.sendall(command_line)
-            response = _receive_status_response(sock)
-        except BaseException:
-            self.close()
-            raise
+        # Validate both commands before starting the non-pipelineable exchange.
+        # The password line remains a local temporary and is sent only after 381.
+        user_line = _encode_authinfo_command(b"USER", username, "username")
+        password_line = _encode_authinfo_command(b"PASS", password, "password")
+        response = self._send_command_line(user_line)
 
-        # RFC 3977 section 3.2.1 requires the server to close after 400.
-        if response.code == 400:
-            self.close()
-        return response
+        if response.code == 281:
+            self._authenticated = True
+            return _redact_authinfo_response(response)
+        if response.code == 381:
+            response = self._send_command_line(password_line)
+            if response.code == 281:
+                self._authenticated = True
+                return _redact_authinfo_response(response)
+            if response.code == 381:
+                self.close()
+                raise ProtocolError("invalid AUTHINFO PASS response status 381")
+            return self._handle_authinfo_failure(response, "PASS")
+        return self._handle_authinfo_failure(response, "USER")
 
     def starttls(
         self, context: ssl.SSLContext | None = None
@@ -193,6 +229,9 @@ class Connection:
             raise ConnectionError("connection is closed")
         if self._tls_active:
             raise RuntimeError("TLS is already active")
+        if self._authenticated:
+            # RFC 4642 section 2.2.1 makes STARTTLS invalid after authentication.
+            raise RuntimeError("STARTTLS is unavailable after authentication")
         if context is not None and not isinstance(context, ssl.SSLContext):
             raise TypeError("context must be an ssl.SSLContext")
 
@@ -225,6 +264,7 @@ class Connection:
 
         self._socket = tls_sock
         self._tls_active = True
+        self._authenticated = False
         # A successful handshake resets NNTP to immediately after the greeting.
         # Capabilities are not cached, so only selection state needs clearing.
         self.selected_group = None
@@ -410,6 +450,7 @@ class Connection:
         sock = self._socket
         self._socket = None
         self._tls_active = False
+        self._authenticated = False
         self.selected_group = None
         self.current_article = None
         article_content = self._article_content
@@ -418,6 +459,43 @@ class Connection:
             article_content._connection_closed()
         if sock is not None:
             sock.close()
+
+    def _send_command_line(self, command_line: bytes) -> StatusResponse:
+        sock = self._socket
+        if sock is None:
+            raise ConnectionError("connection is closed")
+        if self._article_content is not None:
+            raise RuntimeError("article content has not been fully consumed")
+
+        try:
+            sock.sendall(command_line)
+            response = _receive_status_response(sock)
+        except BaseException:
+            self.close()
+            raise
+
+        # RFC 3977 section 3.2.1 requires the server to close after 400.
+        if response.code == 400:
+            self.close()
+        return response
+
+    def _handle_authinfo_failure(
+        self, response: StatusResponse, variant: str
+    ) -> StatusResponse:
+        # RFC 4643 sections 2.2 and 2.3 prohibit 480 for every AUTHINFO
+        # command. Other complete 4xx/5xx replies reject this attempt without
+        # making an otherwise usable session invalid.
+        if response.code == 480:
+            self.close()
+            raise ProtocolError(
+                f"invalid AUTHINFO {variant} response status {response.code}"
+            )
+        if response.classification.value not in (4, 5):
+            self.close()
+            raise ProtocolError(
+                f"unexpected AUTHINFO {variant} response status {response.code}"
+            )
+        return _redact_authinfo_response(response)
 
     def _article_content_command(
         self, keyword: str, success_code: int, target: int | str | None
@@ -617,6 +695,43 @@ def _encode_command(keyword: str, arguments: tuple[str, ...]) -> bytes:
     if len(command_line) > _MAX_COMMAND_LINE_OCTETS:
         raise ValueError("command line exceeds 512 octets")
     return command_line
+
+
+def _encode_authinfo_command(
+    variant: bytes, credential: str, credential_name: str
+) -> bytes:
+    try:
+        credential_octets = credential.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{credential_name} must be valid UTF-8") from None
+    if not credential_octets:
+        raise ValueError(f"{credential_name} must not be empty")
+    if _UTF8_BOM in credential_octets:
+        raise ValueError(
+            f"{credential_name} must not contain a UTF-8 byte order mark"
+        )
+
+    # Verified RFC 4643 erratum 1787 corrects user-pass-char to CTRL /
+    # %x21-FF: NUL, TAB, LF, CR, and SP are excluded, while the other control
+    # octets and DEL are legal. The optional whitespace extension is omitted.
+    if any(octet in (0x00, 0x09, 0x0A, 0x0D, 0x20) for octet in credential_octets):
+        raise ValueError(f"{credential_name} contains an invalid octet")
+
+    encoded_arguments = variant + b" " + credential_octets
+    if len(encoded_arguments) > _MAX_COMMAND_ARGUMENTS_OCTETS:
+        raise ValueError("AUTHINFO arguments exceed 497 octets")
+
+    command_line = b"AUTHINFO " + encoded_arguments + b"\r\n"
+    if len(command_line) > _MAX_COMMAND_LINE_OCTETS:
+        raise ValueError("AUTHINFO command line exceeds 512 octets")
+    return command_line
+
+
+def _redact_authinfo_response(response: StatusResponse) -> StatusResponse:
+    # A non-conforming server could echo credentials in trailing commentary.
+    # Retain the actionable status while preventing that text from escaping in
+    # a returned representation.
+    return StatusResponse(response.code, b"")
 
 
 def _is_ascii_letter(octet: int) -> bool:
