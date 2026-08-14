@@ -11,6 +11,7 @@ from types import TracebackType
 from ._response import (
     _MAX_STATUS_LINE_OCTETS,
     _UTF8_BOM,
+    ResponseClass,
     StatusResponse,
     parse_status_line,
 )
@@ -359,6 +360,7 @@ class Connection:
         """Request and parse the server's current capability list."""
         response = self._command("CAPABILITIES")
         if response.code != 101:
+            self._require_failure_response(response, "CAPABILITIES")
             return response, {}
 
         body = self._read_multiline()
@@ -368,6 +370,7 @@ class Connection:
         """Request and parse the server's active newsgroup list."""
         response = self._command("LIST", "ACTIVE")
         if response.code != 215:
+            self._require_failure_response(response, "LIST ACTIVE")
             return response, ()
 
         sock = self._socket
@@ -411,6 +414,7 @@ class Connection:
 
         response = self._command("GROUP", name)
         if response.code != 211:
+            self._require_failure_response(response, "GROUP")
             return response, None
 
         try:
@@ -466,6 +470,7 @@ class Connection:
         """Request the server's current overview field order."""
         response = self._command("LIST", "OVERVIEW.FMT")
         if response.code != 215:
+            self._require_failure_response(response, "LIST OVERVIEW.FMT")
             return response, None
 
         body = self._read_multiline()
@@ -488,6 +493,7 @@ class Connection:
         argument = _format_overview_target(target)
         response = self._command("OVER", argument)
         if response.code != 224:
+            self._require_failure_response(response, "OVER")
             # RFC 3977 section 8.3.2: 412 confirms that the server no longer
             # has a valid selected group, even if local state said otherwise.
             if response.code == 412:
@@ -590,6 +596,22 @@ class Connection:
         if response.code == 400:
             self.close()
         return response
+
+    def _require_failure_response(
+        self, response: StatusResponse, command: str
+    ) -> None:
+        # RFC 3977 section 3.2 fixes response framing by status code. Once a
+        # command's expected success code has been excluded, only a complete
+        # 4xx/5xx failure can be returned without guessing at further framing.
+        if response.classification in (
+            ResponseClass.COMMAND_FAILURE,
+            ResponseClass.COMMAND_ERROR,
+        ):
+            return
+        self.close()
+        raise ProtocolError(
+            f"unexpected {command} response status {response.code}"
+        )
 
     def _handle_authinfo_failure(
         self, response: StatusResponse, variant: str

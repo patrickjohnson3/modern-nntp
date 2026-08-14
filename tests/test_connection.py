@@ -1600,6 +1600,96 @@ def test_read_multiline_transport_failure_invalidates_connection(
         connection._read_multiline()
 
 
+@pytest.mark.parametrize(
+    "classification_index",
+    [0, 1, 2],
+    ids=["informational", "success", "continuation"],
+)
+@pytest.mark.parametrize(
+    ("method_name", "arguments", "command_name", "command_wire", "statuses"),
+    [
+        (
+            "capabilities",
+            (),
+            "CAPABILITIES",
+            b"CAPABILITIES\r\n",
+            (199, 215, 340),
+        ),
+        (
+            "list_active",
+            (),
+            "LIST ACTIVE",
+            b"LIST ACTIVE\r\n",
+            (101, 224, 340),
+        ),
+        (
+            "group",
+            ("example.group",),
+            "GROUP",
+            b"GROUP example.group\r\n",
+            (101, 215, 340),
+        ),
+        (
+            "list_overview_format",
+            (),
+            "LIST OVERVIEW.FMT",
+            b"LIST OVERVIEW.FMT\r\n",
+            (101, 224, 340),
+        ),
+        (
+            "overview",
+            (1, OVERVIEW_FORMAT),
+            "OVER",
+            b"OVER 1\r\n",
+            (101, 215, 340),
+        ),
+    ],
+)
+def test_command_specific_methods_reject_unexpected_nonfailure_status(
+    socket_pair: tuple[socket.socket, socket.socket],
+    classification_index: int,
+    method_name: str,
+    arguments: tuple[object, ...],
+    command_name: str,
+    command_wire: bytes,
+    statuses: tuple[int, int, int],
+) -> None:
+    client, server = socket_pair
+    status = statuses[classification_index]
+    setup_response = (
+        b"211 1 1 1 example.group\r\n" if method_name == "overview" else b""
+    )
+    multiline_body = (
+        b"200 unread body line\r\n.\r\n"
+        if status in (101, 215, 224)
+        else b""
+    )
+    server.sendall(
+        b"200 server ready\r\n"
+        + setup_response
+        + f"{status} unexpected response\r\n".encode()
+        + multiline_body
+    )
+    connection = connect("news.example")
+    expected_wire = command_wire
+    if method_name == "overview":
+        connection.group("example.group")
+        expected_wire = b"GROUP example.group\r\n" + expected_wire
+
+    method = getattr(connection, method_name)
+    with pytest.raises(
+        ProtocolError,
+        match=rf"unexpected {command_name} response status {status}",
+    ):
+        method(*arguments)
+
+    assert connection.closed is True
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+    assert_received(server, expected_wire)
+
+
 def test_capabilities_sends_command_and_parses_normal_response(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
@@ -1797,20 +1887,21 @@ def test_capabilities_rejects_duplicate_names_case_insensitively(
     connection.close()
 
 
+@pytest.mark.parametrize("status", [403, 503])
 def test_capabilities_returns_rejection_without_reading_multiline_body(
-    socket_pair: tuple[socket.socket, socket.socket],
+    socket_pair: tuple[socket.socket, socket.socket], status: int
 ) -> None:
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
-        b"403 capability lookup unavailable\r\n"
-        b"111 20260814120000\r\n"
+        + f"{status} capability lookup unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
     )
     connection = connect("news.example")
 
     response, capabilities = connection.capabilities()
 
-    assert response == StatusResponse(403, b"capability lookup unavailable")
+    assert response == StatusResponse(status, b"capability lookup unavailable")
     assert capabilities == {}
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
@@ -2179,20 +2270,21 @@ def test_list_active_rejects_malformed_status(
     connection.close()
 
 
+@pytest.mark.parametrize("status", [403, 503])
 def test_list_active_returns_rejection_without_reading_body_or_closing(
-    socket_pair: tuple[socket.socket, socket.socket],
+    socket_pair: tuple[socket.socket, socket.socket], status: int
 ) -> None:
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
-        b"503 active list unavailable\r\n"
-        b"111 20260814120000\r\n"
+        + f"{status} active list unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
     )
     connection = connect("news.example")
 
     response, groups = connection.list_active()
 
-    assert response == StatusResponse(503, b"active list unavailable")
+    assert response == StatusResponse(status, b"active list unavailable")
     assert groups == ()
     assert connection.closed is False
     assert connection._command("DATE").code == 111
@@ -2441,22 +2533,23 @@ def test_group_rejects_invalid_requested_name_without_writing_or_changing_state(
     connection.close()
 
 
+@pytest.mark.parametrize("status", [411, 503])
 def test_group_rejection_preserves_response_connection_and_prior_selection(
-    socket_pair: tuple[socket.socket, socket.socket],
+    socket_pair: tuple[socket.socket, socket.socket], status: int
 ) -> None:
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
         b"211 1 1 1 existing.group\r\n"
-        b"411 requested.group is unknown\r\n"
-        b"111 20260814120000\r\n"
+        + f"{status} requested.group is unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
     )
     connection = connect("news.example")
     _response, existing = connection.group("existing.group")
 
     response, selection = connection.group("requested.group")
 
-    assert response == StatusResponse(411, b"requested.group is unknown")
+    assert response == StatusResponse(status, b"requested.group is unavailable")
     assert selection is None
     assert connection.selected_group == existing
     assert connection._command("DATE").code == 111
@@ -2677,20 +2770,21 @@ def test_list_overview_format_rejects_malformed_format_after_consuming_body(
     connection.close()
 
 
+@pytest.mark.parametrize("status", [403, 503])
 def test_list_overview_format_returns_rejection_without_reading_a_body(
-    socket_pair: tuple[socket.socket, socket.socket],
+    socket_pair: tuple[socket.socket, socket.socket], status: int
 ) -> None:
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
-        b"503 overview database unavailable\r\n"
-        b"111 20260814120000\r\n"
+        + f"{status} overview database unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
     )
     connection = connect("news.example")
 
     response, overview_format = connection.list_overview_format()
 
-    assert response == StatusResponse(503, b"overview database unavailable")
+    assert response == StatusResponse(status, b"overview database unavailable")
     assert overview_format is None
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
@@ -3157,15 +3251,16 @@ def test_overview_rejects_records_inconsistent_with_requested_range(
     connection.close()
 
 
-def test_overview_represents_protocol_valid_empty_range_with_423_rejection(
-    socket_pair: tuple[socket.socket, socket.socket],
+@pytest.mark.parametrize("status", [423, 503])
+def test_overview_returns_failure_without_invalidating_connection(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
 ) -> None:
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
         b"211 1 1 1 example.group\r\n"
-        b"423 no articles in that range\r\n"
-        b"111 20260814120000\r\n"
+        + f"{status} overview unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
     )
     connection = connect("news.example")
     connection.group("example.group")
@@ -3173,7 +3268,7 @@ def test_overview_represents_protocol_valid_empty_range_with_423_rejection(
 
     response, records = connection.overview((99, 100), OVERVIEW_FORMAT)
 
-    assert response == StatusResponse(423, b"no articles in that range")
+    assert response == StatusResponse(status, b"overview unavailable")
     assert records == ()
     assert connection.selected_group == selected
     assert connection._command("DATE").code == 111
