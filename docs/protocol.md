@@ -199,6 +199,30 @@ multiline block.
 No article, header, MIME, or charset validation occurs at this boundary;
 non-conformant stored articles remain opaque bytes for higher layers to handle.
 
+## Article posting
+
+RFC 3977 Section 6.3.1 defines `POST` as a non-pipelineable two-stage exchange.
+The client sends article data only after status 340, then waits for status 240
+or a failure response after the terminating line. An initial rejection sends no
+article octets. Either initial or final valid 4xx/5xx status is preserved; a
+generic 400 still closes the session. Loss of transport or framing after the
+server requests the article is fatal, and a missing final response leaves the
+posting outcome unknown as described by RFC 3977.
+
+`post()` accepts a complete `bytes` proto-article. It must contain at least one
+header line, an empty CRLF header/body separator, and canonical CRLF-delimited
+lines, and it must end in CRLF. NUL and bare CR or LF are rejected. Physical
+logical lines are limited to 998 octets excluding CRLF by RFC 5536 Section 2.2
+and its RFC 5322/MIME base; the extra transport dot is not counted. The method
+does not decode content or validate header fields, MIME, mandatory Netnews
+headers, moderation policy, or Message-ID semantics. RFC 5537 makes those
+proto-article and injection concerns rather than NNTP framing transformations.
+
+Outbound framing preserves every supplied article octet, doubles one leading
+period on each dot-leading logical line, and appends the exact `.` CRLF
+terminator. The generic command method reserves `POST`, preventing callers from
+entering its continuation state without completing the article exchange.
+
 ## Article navigation
 
 RFC 3977 Sections 6.1.3 and 6.1.4 define `LAST` and `NEXT` as no-argument

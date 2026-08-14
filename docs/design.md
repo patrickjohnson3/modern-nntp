@@ -37,7 +37,8 @@ The implementation should have one clear path for each of these operations:
 4. read a multiline block when that command and status require it;
 5. upgrade the connection to TLS when requested;
 6. authenticate directly with `AUTHINFO USER` / `AUTHINFO PASS`; and
-7. close the session cleanly or invalidate it after I/O failure.
+7. post one caller-formed article with direct outbound multiline framing; and
+8. close the session cleanly or invalidate it after I/O failure.
 
 Protocol state belongs to the session. Selected group/article state and cached
 capabilities change only after a successful server response. Once framing is
@@ -70,6 +71,15 @@ exhaustion closes the connection because unread data cannot be distinguished
 safely from a later response. This keeps memory use proportional to the
 longest received line rather than the complete article. `STAT` shares article
 identity and targeting rules but has no content stream.
+
+Posting accepts one complete immutable `bytes` value in canonical NNTP article
+form. This deliberately keeps article composition and semantic validation out
+of the connection while allowing every line and separator to be validated
+before the server is asked to enter the `POST` continuation state. Transmission
+walks that input incrementally and allocates no second fully framed article;
+the caller still bears the memory cost of holding the complete input. A future
+incremental input API would need a demonstrated ownership and failure model and
+is not implied by this method.
 
 The connection records a current `ArticleIdentity` only after a successful
 numeric or implicit-current article command returns both its number and

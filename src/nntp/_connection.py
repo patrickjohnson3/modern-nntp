@@ -18,6 +18,7 @@ from ._response import (
 _DEFAULT_PORT = 119
 _MAX_COMMAND_LINE_OCTETS = 512
 _MAX_COMMAND_ARGUMENTS_OCTETS = 497
+_MAX_ARTICLE_LINE_OCTETS = 998
 _MAX_ARTICLE_NUMBER = 2_147_483_647
 
 
@@ -173,7 +174,49 @@ class Connection:
         """Send one command and receive its initial response line."""
         if isinstance(keyword, str) and keyword.upper() == "AUTHINFO":
             raise ValueError("AUTHINFO must be sent with authenticate()")
+        if isinstance(keyword, str) and keyword.upper() == "POST":
+            raise ValueError("POST must be sent with post()")
         return self._send_command_line(_encode_command(keyword, arguments))
+
+    def post(
+        self, article: bytes
+    ) -> tuple[StatusResponse, StatusResponse | None]:
+        """Submit one already-formed, CRLF-delimited Netnews article."""
+        if self._socket is None:
+            raise ConnectionError("connection is closed")
+        _validate_post_article(article)
+
+        # RFC 3977 section 6.3.1: POST is a two-stage exchange, and article
+        # data must not be sent unless the server explicitly requests it.
+        initial = self._send_command_line(b"POST\r\n")
+        if initial.code != 340:
+            if initial.classification.value not in (4, 5):
+                self.close()
+                raise ProtocolError(
+                    f"unexpected POST initial response status {initial.code}"
+                )
+            return initial, None
+
+        sock = self._socket
+        if sock is None:  # pragma: no cover - status 340 cannot close it.
+            raise ConnectionError("connection is closed")
+        try:
+            _send_post_article(sock, article)
+            final = _receive_status_response(sock)
+        except BaseException:
+            # Once any article octet may have been sent, only the final status
+            # can re-establish framing. A failed exchange is not recoverable.
+            self.close()
+            raise
+
+        if final.code == 400:
+            self.close()
+        elif final.code != 240 and final.classification.value not in (4, 5):
+            self.close()
+            raise ProtocolError(
+                f"unexpected POST final response status {final.code}"
+            )
+        return initial, final
 
     def authenticate(
         self,
@@ -725,6 +768,54 @@ def _encode_authinfo_command(
     if len(command_line) > _MAX_COMMAND_LINE_OCTETS:
         raise ValueError("AUTHINFO command line exceeds 512 octets")
     return command_line
+
+
+def _validate_post_article(article: bytes) -> None:
+    if not isinstance(article, bytes):
+        raise TypeError("article must be bytes")
+    if not article:
+        raise ValueError("article must not be empty")
+    if b"\x00" in article:
+        raise ValueError("article must not contain NUL")
+
+    # RFC 3977 section 3.6 requires canonical CRLF separation, at least one
+    # header line, a header/body separator, and a final CRLF. RFC 5536 section
+    # 2 and its RFC 5322/MIME base limit generated physical lines to 998
+    # octets, excluding CRLF. Dot-stuffing is transport syntax and is not
+    # included in this logical article-line limit.
+    start = 0
+    header_body_separator: int | None = None
+    while start < len(article):
+        lf = article.find(b"\n", start)
+        if lf < 0 or lf == start or article[lf - 1] != 0x0D:
+            raise ValueError("article lines must end with CRLF")
+        content_end = lf - 1
+        if b"\r" in article[start:content_end]:
+            raise ValueError("article contains CR outside a CRLF pair")
+        if content_end - start > _MAX_ARTICLE_LINE_OCTETS:
+            raise ValueError("article line exceeds 998 octets")
+        if header_body_separator is None and content_end == start:
+            if start == 0:
+                raise ValueError("article must contain at least one header line")
+            header_body_separator = start
+        start = lf + 1
+
+    if header_body_separator is None:
+        raise ValueError("article must contain a header/body separator")
+
+
+def _send_post_article(sock: socket.socket, article: bytes) -> None:
+    # RFC 3977 sections 3.1.1 and 6.3.1 require one extra leading dot on
+    # logical dot-leading lines, followed by the exact multiline terminator.
+    view = memoryview(article)
+    start = 0
+    while start < len(article):
+        end = article.find(b"\r\n", start) + 2
+        if article[start] == 0x2E:
+            sock.sendall(b".")
+        sock.sendall(view[start:end])
+        start = end
+    sock.sendall(b".\r\n")
 
 
 def _redact_authinfo_response(response: StatusResponse) -> StatusResponse:
