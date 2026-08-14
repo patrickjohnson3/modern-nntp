@@ -597,3 +597,270 @@ def test_read_multiline_transport_failure_invalidates_connection(
 
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.read_multiline()
+
+
+def test_capabilities_sends_command_and_parses_normal_response(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"VERSION 2\r\n"
+        b"READER\r\n"
+        b"POST\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    response, capabilities = connection.capabilities()
+
+    assert response == StatusResponse(101, b"Capability list follows")
+    assert capabilities == {
+        b"VERSION": (b"2",),
+        b"READER": (),
+        b"POST": (),
+    }
+    assert_received(server, b"CAPABILITIES\r\n")
+    connection.close()
+
+
+def test_capabilities_preserves_arguments_and_accepts_space_or_tab_separators(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    implementation = "Café-News/1.0".encode()
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"VERSION 2 3\r\n"
+        b"LIST  ACTIVE\tNEWSGROUPS\r\n"
+        b"IMPLEMENTATION "
+        + implementation
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, capabilities = connection.capabilities()
+
+    assert capabilities[b"VERSION"] == (b"2", b"3")
+    assert capabilities[b"LIST"] == (b"ACTIVE", b"NEWSGROUPS")
+    assert capabilities[b"IMPLEMENTATION"] == (implementation,)
+    connection.close()
+
+
+def test_capabilities_normalizes_names_but_preserves_argument_case(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"version 2\r\n"
+        b"reader\r\n"
+        b"LiSt active NeWsGrOuPs\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, capabilities = connection.capabilities()
+
+    assert capabilities == {
+        b"VERSION": (b"2",),
+        b"READER": (),
+        b"LIST": (b"active", b"NeWsGrOuPs"),
+    }
+    connection.close()
+
+
+def test_capabilities_ignores_reserved_nonletter_line(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"!future-format \xff\r\n"
+        b"VERSION 2\r\n"
+        b"READER\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, capabilities = connection.capabilities()
+
+    assert capabilities == {b"VERSION": (b"2",), b"READER": ()}
+    connection.close()
+
+
+def test_capabilities_rejects_empty_list_without_losing_framing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="does not contain VERSION"):
+        connection.capabilities()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("malformed_line", "message"),
+    [
+        (b"BAD_LABEL argument", "label has invalid syntax"),
+        (b"XY argument", "label has invalid syntax"),
+        (b"READER ", "trailing whitespace"),
+        (b"XUTF8 \xff", "argument has invalid syntax"),
+        (b"XEMPTY\t", "trailing whitespace"),
+        (b"XBOM before\xef\xbb\xbfafter", "argument has invalid syntax"),
+        (b"", "empty line"),
+    ],
+)
+def test_capabilities_rejects_malformed_line_without_losing_framing(
+    socket_pair: tuple[socket.socket, socket.socket],
+    malformed_line: bytes,
+    message: str,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"VERSION 2\r\n"
+        + malformed_line
+        + b"\r\n.\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.capabilities()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "version_line",
+    [b"READER\r\nVERSION 2", b"VERSION", b"VERSION 0", b"VERSION 02", b"VERSION 1234567"],
+)
+def test_capabilities_requires_valid_first_version_line(
+    socket_pair: tuple[socket.socket, socket.socket], version_line: bytes
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        + version_line
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="VERSION"):
+        connection.capabilities()
+
+    connection.close()
+
+
+def test_capabilities_rejects_duplicate_names_case_insensitively(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"VERSION 2\r\n"
+        b"READER\r\n"
+        b"reader extra\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="duplicate label"):
+        connection.capabilities()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_capabilities_returns_rejection_without_reading_multiline_body(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"403 capability lookup unavailable\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    response, capabilities = connection.capabilities()
+
+    assert response == StatusResponse(403, b"capability lookup unavailable")
+    assert capabilities == {}
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
+    connection.close()
+
+
+def test_capabilities_multiline_failure_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 Capability list follows\r\n"
+        b"VERSION 2\r\n"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.capabilities()
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.capabilities()
+    assert_received(server, b"CAPABILITIES\r\n")
+
+
+def test_capabilities_fetches_current_list_on_every_call(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"101 First capability list follows\r\n"
+        b"VERSION 2\r\n"
+        b"READER\r\n"
+        b".\r\n"
+        b"101 Updated capability list follows\r\n"
+        b"VERSION 2\r\n"
+        b"STARTTLS\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    _first_response, first = connection.capabilities()
+    _second_response, second = connection.capabilities()
+
+    assert b"READER" in first
+    assert b"STARTTLS" not in first
+    assert b"STARTTLS" in second
+    assert b"READER" not in second
+    assert_received(server, b"CAPABILITIES\r\nCAPABILITIES\r\n")
+    connection.close()

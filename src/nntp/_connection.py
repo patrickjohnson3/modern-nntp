@@ -58,6 +58,17 @@ class Connection:
             self.close()
         return response
 
+    def capabilities(
+        self,
+    ) -> tuple[StatusResponse, dict[bytes, tuple[bytes, ...]]]:
+        """Request and parse the server's current capability list."""
+        response = self.command("CAPABILITIES")
+        if response.code != 101:
+            return response, {}
+
+        body = self.read_multiline()
+        return response, _parse_capability_list(body)
+
     def read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
         sock = self._socket
@@ -116,18 +127,7 @@ def _encode_command(keyword: str, arguments: tuple[str, ...]) -> bytes:
     except UnicodeEncodeError:
         raise ValueError("command keyword must be ASCII") from None
 
-    if (
-        len(keyword_octets) < 3
-        or not _is_ascii_letter(keyword_octets[0])
-        or any(
-            not (
-                _is_ascii_letter(octet)
-                or 0x30 <= octet <= 0x39
-                or octet in (0x2D, 0x2E)
-            )
-            for octet in keyword_octets
-        )
-    ):
+    if not _is_keyword(keyword_octets):
         raise ValueError("command keyword has invalid syntax")
 
     argument_octets = []
@@ -162,6 +162,84 @@ def _encode_command(keyword: str, arguments: tuple[str, ...]) -> bytes:
 
 def _is_ascii_letter(octet: int) -> bool:
     return 0x41 <= octet <= 0x5A or 0x61 <= octet <= 0x7A
+
+
+def _is_keyword(value: bytes) -> bool:
+    return (
+        len(value) >= 3
+        and _is_ascii_letter(value[0])
+        and all(
+            _is_ascii_letter(octet)
+            or 0x30 <= octet <= 0x39
+            or octet in (0x2D, 0x2E)
+            for octet in value
+        )
+    )
+
+
+def _parse_capability_list(body: bytes) -> dict[bytes, tuple[bytes, ...]]:
+    # RFC 3977 sections 3.3.1, 5.2.2, 9.4.3, 9.5, and 9.8 define this
+    # grammar. Names are keywords; argument tokens remain opaque bytes.
+    capabilities: dict[bytes, tuple[bytes, ...]] = {}
+    lines = () if not body else body[:-2].split(b"\r\n")
+
+    for line in lines:
+        if not line:
+            raise ProtocolError("capability list contains an empty line")
+
+        # Non-letter prefixes are reserved for future specifications. Clients
+        # must ignore lines they do not understand (RFC 3977 section 3.3.1).
+        if not _is_ascii_letter(line[0]):
+            continue
+        if line[-1] in (0x20, 0x09):
+            raise ProtocolError("capability line has trailing whitespace")
+
+        tokens = tuple(
+            token for token in line.replace(b"\t", b" ").split(b" ") if token
+        )
+        label = tokens[0]
+        arguments = tokens[1:]
+        if not _is_keyword(label):
+            raise ProtocolError("capability label has invalid syntax")
+        if any(not _is_capability_token(argument) for argument in arguments):
+            raise ProtocolError("capability argument has invalid syntax")
+
+        normalized_label = label.upper()
+        if not capabilities and normalized_label != b"VERSION":
+            raise ProtocolError("VERSION must be the first capability")
+        if normalized_label in capabilities:
+            raise ProtocolError("capability list contains a duplicate label")
+        if normalized_label == b"VERSION" and not _are_version_arguments(arguments):
+            raise ProtocolError("VERSION capability has invalid arguments")
+
+        capabilities[normalized_label] = arguments
+
+    if b"VERSION" not in capabilities:
+        raise ProtocolError("capability list does not contain VERSION")
+    return capabilities
+
+
+def _is_capability_token(token: bytes) -> bool:
+    if (
+        not token
+        or _UTF8_BOM in token
+        or any(octet <= 0x20 or octet == 0x7F for octet in token)
+    ):
+        return False
+    try:
+        token.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _are_version_arguments(arguments: tuple[bytes, ...]) -> bool:
+    return bool(arguments) and all(
+        1 <= len(argument) <= 6
+        and argument[0] != 0x30
+        and all(0x30 <= octet <= 0x39 for octet in argument)
+        for argument in arguments
+    )
 
 
 def _receive_status_response(sock: socket.socket) -> StatusResponse:
