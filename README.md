@@ -42,8 +42,10 @@ with connect("news.example", timeout=10) as client:
     #     response, capabilities = client.capabilities()
 
     response, groups = client.list_active()
+    if response.code != 215:
+        raise RuntimeError(f"LIST ACTIVE rejected with status {response.code}")
     if not groups:
-        raise RuntimeError("server returned no active groups")
+        raise RuntimeError("server returned a successful empty active-group list")
     response, selected = client.group(groups[0].name)
     response, overview_format = client.list_overview_format()
     if (
