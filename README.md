@@ -36,7 +36,8 @@ with connect("news.example", timeout=10) as client:
         if response.code == 382:
             response, capabilities = client.capabilities()
 
-    # Authenticate only when the server requires it and TLS is active:
+    # Authenticate only when the server requires it and TLS is active.
+    # Credentials may be exact bytes or strings encoded strictly as UTF-8:
     # if client.authenticate("username", "password").code == 281:
     #     response, capabilities = client.capabilities()
 
@@ -87,6 +88,8 @@ implementation details.
 `STARTTLS` uses system trust, certificate verification, and hostname
 verification by default. Authentication refuses to send credentials over
 plaintext unless the caller explicitly passes `allow_insecure=True`.
+`authenticate()` accepts exact `bytes` credentials or UTF-8 `str` values; its
+password is optional for servers that authenticate from `AUTHINFO USER` alone.
 Capabilities must be queried again after STARTTLS or successful authentication.
 
 ## Deliberate non-goals

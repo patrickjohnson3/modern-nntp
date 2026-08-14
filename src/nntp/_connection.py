@@ -238,12 +238,12 @@ class Connection:
 
     def authenticate(
         self,
-        username: str,
-        password: str,
+        username: bytes | str,
+        password: bytes | str | None = None,
         *,
         allow_insecure: bool = False,
     ) -> StatusResponse:
-        """Authenticate with AUTHINFO USER/PASS, requiring TLS by default."""
+        """Authenticate with exact bytes or UTF-8 text, requiring TLS by default."""
         if self._socket is None:
             raise ConnectionError("connection is closed")
         if self._authenticated:
@@ -256,21 +256,28 @@ class Connection:
             raise RuntimeError(
                 "authentication requires TLS unless allow_insecure=True"
             )
-        if not isinstance(username, str):
-            raise TypeError("username must be str")
-        if not isinstance(password, str):
-            raise TypeError("password must be str")
+        if not isinstance(username, (bytes, str)):
+            raise TypeError("username must be bytes or str")
+        if password is not None and not isinstance(password, (bytes, str)):
+            raise TypeError("password must be bytes, str, or None")
 
-        # Validate both commands before starting the non-pipelineable exchange.
-        # The password line remains a local temporary and is sent only after 381.
+        # Validate every supplied credential before starting the non-pipelineable
+        # exchange. The password line remains a local temporary and is sent only
+        # after 381.
         user_line = _encode_authinfo_command(b"USER", username, "username")
-        password_line = _encode_authinfo_command(b"PASS", password, "password")
+        password_line = (
+            None
+            if password is None
+            else _encode_authinfo_command(b"PASS", password, "password")
+        )
         response = self._send_command_line(user_line)
 
         if response.code == 281:
             self._authenticated = True
             return _redact_authinfo_response(response)
         if response.code == 381:
+            if password_line is None:
+                raise ValueError("server requires a password but none was supplied")
             response = self._send_command_line(password_line)
             if response.code == 281:
                 self._authenticated = True
@@ -789,18 +796,17 @@ def _encode_command(keyword: str, arguments: tuple[str, ...]) -> bytes:
 
 
 def _encode_authinfo_command(
-    variant: bytes, credential: str, credential_name: str
+    variant: bytes, credential: bytes | str, credential_name: str
 ) -> bytes:
-    try:
-        credential_octets = credential.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(f"{credential_name} must be valid UTF-8") from None
+    if isinstance(credential, bytes):
+        credential_octets = credential
+    else:
+        try:
+            credential_octets = credential.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"{credential_name} must be valid UTF-8") from None
     if not credential_octets:
         raise ValueError(f"{credential_name} must not be empty")
-    if _UTF8_BOM in credential_octets:
-        raise ValueError(
-            f"{credential_name} must not contain a UTF-8 byte order mark"
-        )
 
     # Verified RFC 4643 erratum 1787 corrects user-pass-char to CTRL /
     # %x21-FF: NUL, TAB, LF, CR, and SP are excluded, while the other control

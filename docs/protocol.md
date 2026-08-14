@@ -146,9 +146,16 @@ credential grammar to `CTRL / %x21-FF`. Accordingly, generated usernames and
 passwords may contain the protocol's legal control octets and DEL but may not
 contain NUL, tab, CR, LF, or space. The optional, ambiguous server extension
 for whitespace credentials is deliberately unsupported. Credentials are
-accepted as `str`, encoded as UTF-8 without canonicalization, rejected if
-empty or if they contain a UTF-8 byte-order mark, and bounded by RFC 3977's
-command argument and line limits before either command is written.
+accepted as exact `bytes` or as `str` values encoded strictly as UTF-8 without
+canonicalization. Empty credentials are rejected by the grammar; UTF-8 BOM
+octets have no special meaning and are permitted. Every supplied credential is
+validated against RFC 3977's command argument and line limits before `USER` is
+written.
+
+The public password argument is optional because `USER` can itself receive
+281. If `USER` receives 381 and no password was supplied, the client raises a
+local error without sending `PASS`; the complete 381 response leaves protocol
+framing intact, so the unauthenticated connection remains usable.
 
 Cleartext USER/PASS is protected by TLS by default. Plaintext use requires the
 explicit keyword-only `allow_insecure=True` override; capability advertisement
@@ -164,9 +171,9 @@ group/current article state. Capabilities are not cached, so callers must issue
 The returned status retains only the response code. AUTHINFO trailing
 commentary is discarded because a non-conforming server could echo a username
 or password into it. Credentials are never retained on the connection. Python
-strings and the temporary encoded command bytes are immutable and cannot be
-securely erased, so callers should avoid retaining credentials longer than
-their own policy requires.
+`str` and `bytes` values and the temporary encoded command bytes are immutable
+and cannot be securely erased, so callers should avoid retaining credentials
+longer than their own policy requires.
 
 ## Article data
 

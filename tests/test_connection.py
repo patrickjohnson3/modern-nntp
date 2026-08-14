@@ -625,9 +625,7 @@ def test_authenticate_user_can_complete_without_sending_pass(
     )
     connection = connect("news.example")
 
-    response = connection.authenticate(
-        "test-only-user", "test-only-unused-password", allow_insecure=True
-    )
+    response = connection.authenticate("test-only-user", allow_insecure=True)
 
     assert response == StatusResponse(281, b"")
     assert connection.authenticated is True
@@ -645,7 +643,7 @@ def test_authenticate_refuses_plaintext_by_default_without_writing(
     connection = connect("news.example")
 
     with pytest.raises(RuntimeError, match="authentication requires TLS"):
-        connection.authenticate("test-only-user", "test-only-password")
+        connection.authenticate("test-only-user")
 
     assert connection.authenticated is False
     assert connection._command("DATE").code == 111
@@ -862,7 +860,7 @@ def test_authenticate_accepts_corrected_rfc_credential_octets(
     connection = connect("news.example")
 
     response = connection.authenticate(
-        "test\x01-user\x7f-caf\N{LATIN SMALL LETTER E WITH ACUTE}",
+        "test\x01-user\x7f-caf\N{LATIN SMALL LETTER E WITH ACUTE}\ufeff",
         "test\x0b-password",
         allow_insecure=True,
     )
@@ -870,8 +868,38 @@ def test_authenticate_accepts_corrected_rfc_credential_octets(
     assert response.code == 281
     assert_received(
         server,
-        b"AUTHINFO USER test\x01-user\x7f-caf\xc3\xa9\r\n"
+        b"AUTHINFO USER test\x01-user\x7f-caf\xc3\xa9\xef\xbb\xbf\r\n"
         b"AUTHINFO PASS test\x0b-password\r\n",
+    )
+    connection.close()
+
+
+def test_authenticate_preserves_exact_non_utf8_byte_credentials(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"381 password required\r\n"
+        b"281 authentication accepted\r\n"
+    )
+    connection = connect("news.example")
+    username = b"synthetic-\xff-user-\xef\xbb\xbf"
+    password = b"synthetic-\xfe-pass-\x01\x7f"
+
+    response = connection.authenticate(
+        username, password, allow_insecure=True
+    )
+
+    assert response == StatusResponse(281, b"")
+    assert connection.authenticated is True
+    assert repr(username) not in repr(response)
+    assert repr(password) not in repr(response)
+    assert repr(password) not in repr(connection)
+    assert_received(
+        server,
+        b"AUTHINFO USER " + username + b"\r\n"
+        b"AUTHINFO PASS " + password + b"\r\n",
     )
     connection.close()
 
@@ -880,19 +908,24 @@ def test_authenticate_accepts_corrected_rfc_credential_octets(
     ("username", "password"),
     [
         ("", "test-only-password"),
+        (b"", b"test-only-password"),
         ("test only user", "test-only-password"),
+        (b"test only user", b"test-only-password"),
         ("test\tuser", "test-only-password"),
         ("test\r\nDATE", "test-only-password"),
         ("test\x00user", "test-only-password"),
-        ("test\N{ZERO WIDTH NO-BREAK SPACE}user", "test-only-password"),
+        ("test\ud800user", "test-only-password"),
         ("test-only-user", "test only password"),
         ("test-only-user", "test\r\nDATE"),
+        ("test-only-user", ""),
+        (b"test-only-user", b""),
+        (b"test-only-user", b"test\x00password"),
     ],
 )
 def test_authenticate_rejects_invalid_credentials_before_writing(
     socket_pair: tuple[socket.socket, socket.socket],
-    username: str,
-    password: str,
+    username: bytes | str,
+    password: bytes | str,
 ) -> None:
     client, server = socket_pair
     server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
@@ -901,13 +934,36 @@ def test_authenticate_rejects_invalid_credentials_before_writing(
     with pytest.raises(ValueError) as caught:
         connection.authenticate(username, password, allow_insecure=True)
 
-    if username:
-        assert username not in repr(caught.value)
-    assert password not in repr(caught.value)
+    assert repr(username) not in repr(caught.value)
+    assert repr(password) not in repr(caught.value)
     assert connection.authenticated is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_authenticate_password_required_without_password_sends_no_pass(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"381 password required\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(
+        ValueError, match="server requires a password but none was supplied"
+    ) as caught:
+        connection.authenticate(b"synthetic-user", allow_insecure=True)
+
+    assert "synthetic-user" not in repr(caught.value)
+    assert connection.authenticated is False
+    assert connection._command("DATE") == StatusResponse(111, b"20260814120000")
+    assert client.fileno() != -1
+    assert_received(server, b"AUTHINFO USER synthetic-user\r\nDATE\r\n")
     connection.close()
 
 

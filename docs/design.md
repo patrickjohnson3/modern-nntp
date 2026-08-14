@@ -137,10 +137,12 @@ requires TLS unless the caller supplies an explicit keyword-only insecure
 override, tracks only whether authentication has succeeded, and preserves
 selected group/article state because this mechanism installs no protocol
 security layer. Authentication response commentary is discarded so a server
-cannot echo credentials through a returned value. The immutable caller
-strings and temporary encoded command lines cannot be securely erased in
-Python; the connection does not retain either credential after the method
-returns.
+cannot echo credentials through a returned value. The immutable caller `str`
+or `bytes` values and temporary encoded command lines cannot be securely
+erased in Python; the connection does not retain either credential after the
+method returns. A password is optional at the API boundary because a server
+may authenticate from `AUTHINFO USER` alone; it is required locally only if
+the server responds with 381.
 
 ## Testing
 
