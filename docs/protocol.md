@@ -12,6 +12,10 @@ The initial normative sources are:
   News Transfer Protocol;
 - [RFC 4642](https://www.rfc-editor.org/rfc/rfc4642.html), the NNTP `STARTTLS`
   extension;
+- [RFC 8143](https://www.rfc-editor.org/rfc/rfc8143.html), updated TLS security
+  requirements for NNTP;
+- [RFC 8996](https://www.rfc-editor.org/rfc/rfc8996.html), which deprecates TLS
+  1.0 and TLS 1.1, including for NNTP;
 - [RFC 4643](https://www.rfc-editor.org/rfc/rfc4643.html), NNTP
   authentication;
 - [RFC 5536](https://www.rfc-editor.org/rfc/rfc5536.html), the Netnews article
@@ -89,11 +93,35 @@ requires clients to accept values that are not UTF-8. Article numbers and the
 two mandatory decimal metadata values are converted to integers only after
 their wire syntax has been validated.
 
-`STARTTLS` upgrades the existing connection as specified by RFC 4642. After a
-successful upgrade, knowledge obtained from the plaintext session must be
-discarded and capabilities discovered again. Authentication secrets must not
-be sent over an unprotected connection unless the caller has made that choice
-explicitly. Secrets must never appear in diagnostics or logs.
+## STARTTLS
+
+RFC 4642 Section 2.2 defines `STARTTLS` as a non-pipelineable command. Status
+382 begins TLS negotiation with the octet immediately following the response
+CRLF. Statuses 502 and 580 reject the upgrade; generic 4xx/5xx failures are
+preserved for callers, but RFC 4642 expressly prohibits 480 and 483 responses
+to this command. A rejection leaves the plaintext session usable unless status
+400 has closed it. After 382, handshake, certificate, hostname, and socket
+failures are fatal because the stream cannot safely return to plaintext.
+
+The default client context comes from `ssl.create_default_context()`. The
+hostname used to open the connection is supplied for both SNI and certificate
+identity checking, as required by RFC 8143 Sections 3.3 and A.5. TLS versions,
+ciphers, and trust roots follow Python and system security policy; in
+particular, this code does not reproduce RFC 4642's obsolete cipher guidance.
+A caller may instead supply an `ssl.SSLContext` directly and is responsible for
+its policy.
+
+After a successful handshake, RFC 4642 Section 2.2.2 resets the NNTP protocol
+to the state immediately after the initial greeting without sending another
+greeting. Selected group and current article are therefore discarded. The
+implementation does not cache capabilities or overview formats, so it has no
+such cache to clear; callers must issue `CAPABILITIES` again before relying on
+extension knowledge from the plaintext session. Capabilities are not
+rediscovered automatically.
+
+Authentication secrets must not be sent over an unprotected connection unless
+the caller has made that choice explicitly. Secrets must never appear in
+diagnostics or logs.
 
 ## Article data
 

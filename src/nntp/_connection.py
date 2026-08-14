@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import ssl
 from collections.abc import Iterator
 from dataclasses import dataclass
 from types import TracebackType
@@ -146,9 +147,13 @@ class ArticleContent(Iterator[bytes]):
 class Connection:
     """An established NNTP connection."""
 
-    def __init__(self, sock: socket.socket, greeting: StatusResponse) -> None:
+    def __init__(
+        self, sock: socket.socket, greeting: StatusResponse, host: str
+    ) -> None:
         self._socket: socket.socket | None = sock
         self._article_content: ArticleContent | None = None
+        self._host = host
+        self._tls_active = False
         self.greeting = greeting
         self.selected_group: GroupSelection | None = None
         self.current_article: ArticleIdentity | None = None
@@ -177,6 +182,53 @@ class Connection:
         # RFC 3977 section 3.2.1 requires the server to close after 400.
         if response.code == 400:
             self.close()
+        return response
+
+    def starttls(
+        self, context: ssl.SSLContext | None = None
+    ) -> StatusResponse:
+        """Upgrade this established plaintext connection to TLS."""
+        sock = self._socket
+        if sock is None:
+            raise ConnectionError("connection is closed")
+        if self._tls_active:
+            raise RuntimeError("TLS is already active")
+        if context is not None and not isinstance(context, ssl.SSLContext):
+            raise TypeError("context must be an ssl.SSLContext")
+
+        tls_context = context if context is not None else ssl.create_default_context()
+        response = self.command("STARTTLS")
+        if response.code != 382:
+            # RFC 4642 section 2.2.1 expressly prohibits these otherwise
+            # generic authentication/security responses for STARTTLS.
+            if response.code in (480, 483):
+                self.close()
+                raise ProtocolError(
+                    f"invalid STARTTLS response status {response.code}"
+                )
+            if response.classification.value not in (4, 5):
+                self.close()
+                raise ProtocolError(
+                    f"unexpected STARTTLS response status {response.code}"
+                )
+            return response
+
+        try:
+            # RFC 8143 sections 3.3 and A.5 require SNI and verification
+            # against the hostname originally used to open the connection.
+            tls_sock = tls_context.wrap_socket(sock, server_hostname=self._host)
+        except BaseException:
+            # After 382, RFC 4642 section 2.2.2 makes a failed handshake fatal;
+            # continuing plaintext could expose data to an indeterminate peer.
+            self.close()
+            raise
+
+        self._socket = tls_sock
+        self._tls_active = True
+        # A successful handshake resets NNTP to immediately after the greeting.
+        # Capabilities are not cached, so only selection state needs clearing.
+        self.selected_group = None
+        self.current_article = None
         return response
 
     def capabilities(
@@ -357,6 +409,7 @@ class Connection:
         """Close the connection; repeated calls have no effect."""
         sock = self._socket
         self._socket = None
+        self._tls_active = False
         self.selected_group = None
         self.current_article = None
         article_content = self._article_content
@@ -516,7 +569,7 @@ def connect(
 
         # RFC 3977 section 5.1 permits only these four greeting codes.
         if greeting.code in (200, 201):
-            return Connection(sock, greeting)
+            return Connection(sock, greeting, host)
         if greeting.code in (400, 502):
             raise GreetingRejected(greeting)
         raise ProtocolError(f"unexpected initial greeting status {greeting.code}")

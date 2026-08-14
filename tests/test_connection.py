@@ -1,5 +1,8 @@
 import socket
+import ssl
+import threading
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +20,10 @@ from nntp._connection import (
     connect,
 )
 from nntp._response import StatusResponse
+
+# This certificate and private key are synthetic, public test fixtures only.
+TLS_CERTIFICATE = Path(__file__).with_name("fixtures") / "starttls-cert.pem"
+TLS_PRIVATE_KEY = Path(__file__).with_name("fixtures") / "starttls-key.pem"
 
 
 @pytest.fixture
@@ -47,6 +54,63 @@ def assert_received(sock: socket.socket, expected: bytes) -> None:
         assert chunk
         received.extend(chunk)
     assert bytes(received) == expected
+
+
+def receive_test_line(sock: socket.socket) -> bytes:
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        octet = sock.recv(1)
+        if not octet:
+            raise AssertionError("test peer reached EOF before a complete line")
+        line.extend(octet)
+    return bytes(line)
+
+
+def start_tls_peer(
+    server: socket.socket, post_tls_response: bytes | None
+) -> tuple[threading.Thread, list[bytes], list[str | None], list[BaseException]]:
+    """Start one narrowly scoped TLS peer for a STARTTLS exchange."""
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(TLS_CERTIFICATE, TLS_PRIVATE_KEY)
+    received: list[bytes] = []
+    server_names: list[str | None] = []
+    errors: list[BaseException] = []
+
+    def record_server_name(
+        tls_socket: ssl.SSLSocket,
+        server_name: str | None,
+        context: ssl.SSLContext,
+    ) -> None:
+        del tls_socket, context
+        server_names.append(server_name)
+
+    server_context.set_servername_callback(record_server_name)
+
+    def serve() -> None:
+        tls_server: ssl.SSLSocket | None = None
+        server.settimeout(5)
+        try:
+            received.append(receive_test_line(server))
+            server.sendall(b"382 Continue with TLS negotiation\r\n")
+            tls_server = server_context.wrap_socket(server, server_side=True)
+            if post_tls_response is not None:
+                received.append(receive_test_line(tls_server))
+                tls_server.sendall(post_tls_response)
+        except (AssertionError, OSError) as exc:
+            errors.append(exc)
+        finally:
+            if tls_server is not None:
+                tls_server.close()
+            else:
+                server.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    return thread, received, server_names, errors
+
+
+def trusted_test_context() -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=str(TLS_CERTIFICATE))
 
 
 def begin_multiline(
@@ -213,6 +277,252 @@ def test_connection_context_manager_closes_socket(
         assert client.fileno() != -1
 
     assert client.fileno() == -1
+
+
+def test_starttls_upgrades_connection_resets_state_and_remains_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\n")
+    thread, received, server_names, errors = start_tls_peer(
+        server, b"111 20260814120000\r\n"
+    )
+
+    response = connection.starttls(trusted_test_context())
+
+    assert response == StatusResponse(382, b"Continue with TLS negotiation")
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(RuntimeError, match="TLS is already active"):
+        connection.starttls(trusted_test_context())
+    assert connection.command("DATE") == StatusResponse(111, b"20260814120000")
+    connection.close()
+    connection.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert received == [b"STARTTLS\r\n", b"DATE\r\n"]
+    assert server_names == ["news.example"]
+    assert errors == []
+
+
+def test_starttls_default_context_verifies_certificates(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+    thread, received, server_names, _errors = start_tls_peer(server, None)
+    standard_create_default_context = ssl.create_default_context
+    contexts: list[ssl.SSLContext] = []
+
+    def create_default_context() -> ssl.SSLContext:
+        context = standard_create_default_context()
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(
+        connection_module.ssl, "create_default_context", create_default_context
+    )
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        connection.starttls()
+
+    assert len(contexts) == 1
+    assert contexts[0].verify_mode == ssl.CERT_REQUIRED
+    assert contexts[0].check_hostname is True
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.command("DATE")
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert received == [b"STARTTLS\r\n"]
+    assert server_names == ["news.example"]
+
+
+def test_starttls_verifies_original_connection_hostname(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+
+    def create_connection(
+        address: tuple[str, int], timeout: float | None = None
+    ) -> socket.socket:
+        assert address == ("other.example", 119)
+        assert timeout is None
+        return client
+
+    monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("other.example")
+    thread, received, server_names, _errors = start_tls_peer(server, None)
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.command("DATE")
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert received == [b"STARTTLS\r\n"]
+    assert server_names == ["other.example"]
+
+
+@pytest.mark.parametrize("code", [502, 580])
+def test_starttls_rejection_preserves_plaintext_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket], code: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        + f"{code} TLS unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    _, selection = connection.group("example.group")
+    _, identity = connection.stat(10)
+
+    response = connection.starttls(trusted_test_context())
+
+    assert response == StatusResponse(code, b"TLS unavailable")
+    assert connection.selected_group == selection
+    assert connection.current_article == identity
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"GROUP example.group\r\n"
+        b"STAT 10\r\n"
+        b"STARTTLS\r\n"
+        b"DATE\r\n",
+    )
+    connection.close()
+
+
+@pytest.mark.parametrize("code", [480, 483])
+def test_starttls_rejects_prohibited_response_status(
+    socket_pair: tuple[socket.socket, socket.socket], code: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(f"200 server ready\r\n{code} invalid response\r\n".encode())
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=f"invalid STARTTLS response status {code}"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_rejects_unexpected_success_status(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n200 not a STARTTLS success\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="unexpected STARTTLS response status 200"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_malformed_response_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n382 malformed framing\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="invalid response line"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.command("DATE")
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_premature_eof_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+    server.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.command("DATE")
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_handshake_failure_prevents_plaintext_continuation(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        b"382 Continue with TLS negotiation\r\n"
+        b"this is not a TLS record"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\n")
+
+    with pytest.raises(ssl.SSLError):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.command("DATE")
+    assert_received(server, b"STARTTLS\r\n")
+    remaining = bytearray()
+    try:
+        while chunk := server.recv(4096):
+            remaining.extend(chunk)
+    except ConnectionResetError:
+        pass
+    assert b"DATE\r\n" not in remaining
+
+
+def test_starttls_rejects_invalid_context_without_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(TypeError, match="context must be an ssl.SSLContext"):
+        connection.starttls(object())  # type: ignore[arg-type]
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
 
 
 def test_command_writes_crlf_terminated_utf8_and_returns_response(

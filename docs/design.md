@@ -98,10 +98,14 @@ clients in separate threads.
 ## Security
 
 TLS uses `ssl.SSLContext` with certificate and hostname verification enabled by
-default. Authentication credentials are caller-provided, retained no longer
-than needed, and redacted from all representations and diagnostics. Changes in
-security state invalidate any protocol knowledge that RFC 4642 says must be
-rediscovered.
+default. `STARTTLS` directly replaces the socket owned by `Connection` after a
+successful handshake; it does not introduce a separate transport layer. A
+caller-supplied context is accepted as an explicit TLS-policy choice. After a
+server accepts the upgrade, any negotiation failure closes the connection, and
+a successful negotiation clears selected group/article state. Capabilities and
+overview formats remain uncached, so callers choose when to rediscover them.
+Authentication credentials are caller-provided, retained no longer than
+needed, and redacted from all representations and diagnostics.
 
 ## Testing
 
