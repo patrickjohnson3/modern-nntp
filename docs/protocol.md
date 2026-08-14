@@ -85,7 +85,11 @@ first seven entries are the five mandatory headers followed by `:bytes` and
 1932](https://www.rfc-editor.org/errata/eid1932) clarifies that all seven
 corresponding fields are mandatory in each `OVER` record. Additional
 advertised field descriptors retain their order and exact ASCII spelling,
-while their record values remain bytes.
+while their record values remain bytes. RFC 3977 Section 8.4 and the Section
+9.6 grammar require one case-insensitive descriptor per field: additional
+entries are either metadata names beginning with `:` or header names ending in
+`:full`. A malformed, non-ASCII, contradictory, or duplicate caller-provided
+format is rejected before `OVER` is sent.
 
 Numeric and range forms of `OVER` require a selected group. A range with no
 existing articles is represented by status 423, not by an empty successful

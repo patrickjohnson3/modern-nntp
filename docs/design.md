@@ -58,11 +58,13 @@ because their text encoding is not reliably determined at this boundary.
 Overview field order is explicit input to overview parsing and is not cached:
 RFC 3977 permits `LIST OVERVIEW.FMT` to return different results within one
 session. Callers can therefore choose when to rediscover it without hidden
-stale state. Overview records are accumulated eagerly into an immutable tuple,
-but each logical multiline line is parsed as it arrives so the complete raw
-block is not also retained. Memory use remains proportional to the requested
-records plus the longest wire line; callers should use bounded ranges when
-response size matters. Overview itself does not expose a stream because its
+stale state. A caller-created format remains a simple immutable value, but the
+same grammar used for format discovery validates it before any `OVER` command
+is sent. Overview records are accumulated eagerly into an immutable tuple, but
+each logical multiline line is parsed as it arrives so the complete raw block
+is not also retained. Memory use remains proportional to the requested records
+plus the longest wire line; callers should use bounded ranges when response
+size matters. Overview itself does not expose a stream because its
 bounded-range use and immutable record result do not require one.
 
 Article retrieval is that first streaming use case. `ARTICLE`, `HEAD`, and

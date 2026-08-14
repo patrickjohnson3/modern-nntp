@@ -2552,6 +2552,14 @@ def test_list_overview_format_accepts_case_and_legacy_metadata_names(
             OVERVIEW_FORMAT_BODY + b":bad:name\r\n",
             "invalid additional field",
         ),
+        (
+            OVERVIEW_FORMAT_BODY + b"Xref:full\r\nxref:FULL\r\n",
+            "duplicate field",
+        ),
+        (
+            OVERVIEW_FORMAT_BODY + b"Subject:full\r\n",
+            "duplicate field",
+        ),
     ],
 )
 def test_list_overview_format_rejects_malformed_format_after_consuming_body(
@@ -2704,6 +2712,117 @@ def test_overview_sends_single_article_number(
 
     assert records[0].article_number == 42
     assert_received(server, b"GROUP example.group\r\nOVER 42\r\n")
+    connection.close()
+
+
+def test_overview_accepts_caller_created_legacy_format(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    overview_format = OverviewFormat(
+        (
+            "subject:",
+            "FROM:",
+            "Date:",
+            "message-id:",
+            "References:",
+            "Bytes:",
+            "Lines:",
+            "Xref:full",
+        )
+    )
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"42\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\t"
+        b"Xref: news.example example.group:42\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, records = connection.overview(42, overview_format)
+
+    assert records[0].additional == (
+        ("Xref:full", b"Xref: news.example example.group:42"),
+    )
+    assert_received(server, b"GROUP example.group\r\nOVER 42\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        (OVERVIEW_FIELDS[:-1], "missing mandatory fields"),
+        (
+            (OVERVIEW_FIELDS[1], OVERVIEW_FIELDS[0], *OVERVIEW_FIELDS[2:]),
+            "invalid mandatory headers",
+        ),
+        (
+            OVERVIEW_FIELDS[:5] + (":bytes", "Lines:"),
+            "invalid mandatory metadata",
+        ),
+        (OVERVIEW_FIELDS + ("Xref:",), "invalid additional field"),
+        (OVERVIEW_FIELDS + (":bad:name",), "invalid additional field"),
+        (OVERVIEW_FIELDS + ("Xr\xe9f:full",), "must be ASCII"),
+        (
+            OVERVIEW_FIELDS + ("Xref:full", "xref:FULL"),
+            "duplicate field",
+        ),
+        (OVERVIEW_FIELDS + ("Subject:full",), "duplicate field"),
+    ],
+)
+def test_overview_rejects_invalid_caller_format_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+    fields: tuple[str, ...],
+    message: str,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"223 1 <id@example>\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(1)
+    selected_group = connection.selected_group
+    current_article = connection.current_article
+
+    with pytest.raises(ValueError, match=message):
+        connection.overview(1, OverviewFormat(fields))
+
+    assert connection.selected_group == selected_group
+    assert connection.current_article == current_article
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nSTAT 1\r\nDATE\r\n")
+    connection.close()
+
+
+def test_overview_rejects_non_string_format_field_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    overview_format = OverviewFormat(
+        OVERVIEW_FIELDS + (b"Xref:full",)  # type: ignore[operator]
+    )
+
+    with pytest.raises(ValueError, match="tuple of strings"):
+        connection.overview(1, overview_format)
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
 
 

@@ -453,6 +453,7 @@ class Connection:
             raise ValueError("no newsgroup is selected")
         if not isinstance(overview_format, OverviewFormat):
             raise TypeError("overview format must be OverviewFormat")
+        _validate_overview_format(overview_format)
 
         argument = _format_overview_target(target)
         response = self._command("OVER", argument)
@@ -1015,8 +1016,29 @@ def _parse_overview_format(body: bytes) -> OverviewFormat:
     # RFC 3977 sections 8.4 and 9.6 fix the first seven entries and define
     # the grammar for subsequent header and metadata fields.
     fields = () if not body else tuple(body[:-2].split(b"\r\n"))
+    try:
+        _validate_overview_format_fields(fields)
+    except ValueError as exc:
+        raise ProtocolError(str(exc)) from exc
+    return OverviewFormat(tuple(field.decode("ascii") for field in fields))
+
+
+def _validate_overview_format(overview_format: OverviewFormat) -> None:
+    fields = overview_format.fields
+    if not isinstance(fields, tuple) or any(
+        not isinstance(field, str) for field in fields
+    ):
+        raise ValueError("overview format fields must be a tuple of strings")
+    try:
+        encoded_fields = tuple(field.encode("ascii") for field in fields)
+    except UnicodeEncodeError:
+        raise ValueError("overview format fields must be ASCII") from None
+    _validate_overview_format_fields(encoded_fields)
+
+
+def _validate_overview_format_fields(fields: tuple[bytes, ...]) -> None:
     if len(fields) < 7:
-        raise ProtocolError("overview format is missing mandatory fields")
+        raise ValueError("overview format is missing mandatory fields")
 
     normalized = tuple(field.lower() for field in fields[:7])
     if normalized[:5] != (
@@ -1026,16 +1048,29 @@ def _parse_overview_format(body: bytes) -> OverviewFormat:
         b"message-id:",
         b"references:",
     ):
-        raise ProtocolError("overview format has invalid mandatory headers")
+        raise ValueError("overview format has invalid mandatory headers")
     if normalized[5:] not in (
         (b":bytes", b":lines"),
         (b"bytes:", b"lines:"),
     ):
-        raise ProtocolError("overview format has invalid mandatory metadata")
+        raise ValueError("overview format has invalid mandatory metadata")
 
     if any(not _is_overview_additional_field(field) for field in fields[7:]):
-        raise ProtocolError("overview format has an invalid additional field")
-    return OverviewFormat(tuple(field.decode("ascii") for field in fields))
+        raise ValueError("overview format has an invalid additional field")
+
+    identities = {
+        ("header", field[:-1]) for field in normalized[:5]
+    } | {("metadata", b":bytes"), ("metadata", b":lines")}
+    for field in fields[7:]:
+        normalized_field = field.lower()
+        identity = (
+            ("metadata", normalized_field)
+            if normalized_field.startswith(b":")
+            else ("header", normalized_field[:-5])
+        )
+        if identity in identities:
+            raise ValueError("overview format contains a duplicate field")
+        identities.add(identity)
 
 
 def _parse_overview_record(

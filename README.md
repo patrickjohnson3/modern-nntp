@@ -75,7 +75,9 @@ Applications should import from `nntp`. `connect()` returns the central
 one-shot line iterator returned by article commands. `GreetingRejected`
 reports a valid server refusal during connection setup, while `ProtocolError`
 reports malformed protocol input. Underscore-prefixed modules and names are
-implementation details.
+implementation details. `OverviewFormat` may also be constructed by callers;
+`Connection.overview()` validates its ASCII field grammar before sending a
+command.
 
 ## Supported operations
 
