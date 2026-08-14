@@ -1,0 +1,30 @@
+"""Shared pytest fixtures for deterministic socket tests."""
+
+import socket
+from collections.abc import Iterator
+
+import pytest
+
+import nntp._connection as connection_module
+from tests._socket_helpers import make_socket_pair
+
+
+@pytest.fixture
+def socket_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[socket.socket, socket.socket]]:
+    client, server = make_socket_pair()
+
+    def create_connection(
+        address: tuple[str, int], timeout: float | None = None
+    ) -> socket.socket:
+        assert address == ("news.example", 119)
+        assert timeout is None
+        return client
+
+    monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
+    try:
+        yield client, server
+    finally:
+        client.close()
+        server.close()

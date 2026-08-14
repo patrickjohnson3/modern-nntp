@@ -1,0 +1,870 @@
+import socket
+import ssl
+import threading
+from pathlib import Path
+
+import pytest
+
+import nntp._connection as connection_module
+from nntp import ProtocolError, StatusResponse, connect
+from tests._socket_helpers import (
+    TEST_SOCKET_TIMEOUT,
+    assert_received,
+    use_scripted_socket,
+)
+
+# This certificate and private key are synthetic, public test fixtures only.
+TLS_CERTIFICATE = Path(__file__).with_name("fixtures") / "starttls-cert.pem"
+TLS_PRIVATE_KEY = Path(__file__).with_name("fixtures") / "starttls-key.pem"
+
+
+def receive_test_line(sock: socket.socket) -> bytes:
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        octet = sock.recv(1)
+        if not octet:
+            raise AssertionError("test peer reached EOF before a complete line")
+        line.extend(octet)
+    return bytes(line)
+
+
+def start_tls_peer(
+    server: socket.socket, post_tls_responses: tuple[bytes, ...] | None
+) -> tuple[threading.Thread, list[bytes], list[str | None], list[BaseException]]:
+    """Start one narrowly scoped TLS peer for a STARTTLS exchange."""
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(TLS_CERTIFICATE, TLS_PRIVATE_KEY)
+    received: list[bytes] = []
+    server_names: list[str | None] = []
+    errors: list[BaseException] = []
+
+    def record_server_name(
+        tls_socket: ssl.SSLSocket,
+        server_name: str | None,
+        context: ssl.SSLContext,
+    ) -> None:
+        del tls_socket, context
+        server_names.append(server_name)
+
+    server_context.set_servername_callback(record_server_name)
+
+    def serve() -> None:
+        tls_server: ssl.SSLSocket | None = None
+        server.settimeout(TEST_SOCKET_TIMEOUT)
+        try:
+            received.append(receive_test_line(server))
+            server.sendall(b"382 Continue with TLS negotiation\r\n")
+            tls_server = server_context.wrap_socket(server, server_side=True)
+            if post_tls_responses is not None:
+                for response in post_tls_responses:
+                    received.append(receive_test_line(tls_server))
+                    tls_server.sendall(response)
+        except (AssertionError, OSError) as exc:
+            errors.append(exc)
+        finally:
+            if tls_server is not None:
+                tls_server.close()
+            else:
+                server.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    return thread, received, server_names, errors
+
+
+def trusted_test_context() -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=str(TLS_CERTIFICATE))
+
+
+def test_starttls_upgrades_connection_resets_state_and_remains_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\n")
+    thread, received, server_names, errors = start_tls_peer(
+        server, (b"111 20260814120000\r\n",)
+    )
+
+    response = connection.starttls(trusted_test_context())
+
+    assert response == StatusResponse(382, b"Continue with TLS negotiation")
+    assert connection.closed is False
+    assert connection._receive_buffer == bytearray()
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(RuntimeError, match="TLS is already active"):
+        connection.starttls(trusted_test_context())
+    assert connection._command("DATE") == StatusResponse(111, b"20260814120000")
+    connection.close()
+    connection.close()
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
+    assert not thread.is_alive()
+    assert received == [b"STARTTLS\r\n", b"DATE\r\n"]
+    assert server_names == ["news.example"]
+    assert errors == []
+
+
+def test_starttls_default_context_verifies_certificates(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+    thread, received, server_names, _errors = start_tls_peer(server, None)
+    standard_create_default_context = ssl.create_default_context
+    contexts: list[ssl.SSLContext] = []
+
+    def create_default_context() -> ssl.SSLContext:
+        context = standard_create_default_context()
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(
+        connection_module.ssl, "create_default_context", create_default_context
+    )
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        connection.starttls()
+
+    assert len(contexts) == 1
+    assert contexts[0].verify_mode == ssl.CERT_REQUIRED
+    assert contexts[0].check_hostname is True
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
+    assert not thread.is_alive()
+    assert received == [b"STARTTLS\r\n"]
+    assert server_names == ["news.example"]
+
+
+def test_starttls_verifies_original_connection_hostname(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+
+    def create_connection(
+        address: tuple[str, int], timeout: float | None = None
+    ) -> socket.socket:
+        assert address == ("other.example", 119)
+        assert timeout is None
+        return client
+
+    monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("other.example")
+    thread, received, server_names, _errors = start_tls_peer(server, None)
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
+    assert not thread.is_alive()
+    assert received == [b"STARTTLS\r\n"]
+    assert server_names == ["other.example"]
+
+
+@pytest.mark.parametrize("code", [502, 580])
+def test_starttls_rejection_preserves_plaintext_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket], code: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        + f"{code} TLS unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    _, selection = connection.group("example.group")
+    _, identity = connection.stat(10)
+
+    response = connection.starttls(trusted_test_context())
+
+    assert response == StatusResponse(code, b"TLS unavailable")
+    assert connection.closed is False
+    assert connection.selected_group == selection
+    assert connection.current_article == identity
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"GROUP example.group\r\n"
+        b"STAT 10\r\n"
+        b"STARTTLS\r\n"
+        b"DATE\r\n",
+    )
+    connection.close()
+
+
+@pytest.mark.parametrize("code", [480, 483])
+def test_starttls_rejects_prohibited_response_status(
+    socket_pair: tuple[socket.socket, socket.socket], code: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(f"200 server ready\r\n{code} invalid response\r\n".encode())
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=f"invalid STARTTLS response status {code}"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_rejects_unexpected_success_status(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n200 not a STARTTLS success\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="unexpected STARTTLS response status 200"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_malformed_response_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n382 malformed framing\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="invalid response line"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_premature_eof_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+    server.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.starttls(trusted_test_context())
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+    assert_received(server, b"STARTTLS\r\n")
+
+
+def test_starttls_rejects_buffered_plaintext_after_382(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n"
+        b"382 Continue with TLS negotiation\r\n"
+        b"unexpected plaintext"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="plaintext data follows STARTTLS"):
+        connection.starttls(trusted_test_context())
+
+    assert scripted.sent == b"STARTTLS\r\n"
+    assert scripted.closed is True
+    assert connection._receive_buffer == bytearray()
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+
+
+def test_starttls_rejects_invalid_context_without_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(TypeError, match="context must be an ssl.SSLContext"):
+        connection.starttls(object())  # type: ignore[arg-type]
+
+    assert connection.closed is False
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_authenticate_user_pass_over_tls_preserves_selected_article_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+    thread, received, server_names, errors = start_tls_peer(
+        server,
+        (
+            b"211 2 10 20 example.group\r\n",
+            b"223 10 <article.10@example> article exists\r\n",
+            b"381 password required\r\n",
+            b"281 test-only-passphrase accepted\r\n",
+            b"111 20260814120000\r\n",
+        ),
+    )
+    connection.starttls(trusted_test_context())
+    _, selection = connection.group("example.group")
+    _, identity = connection.stat(10)
+
+    response = connection.authenticate("test-only-user", "test-only-passphrase")
+
+    assert response == StatusResponse(281, b"")
+    assert connection.authenticated is True
+    assert connection.selected_group == selection
+    assert connection.current_article == identity
+    assert connection._command("DATE").code == 111
+    assert "test-only-user" not in repr(response)
+    assert "test-only-passphrase" not in repr(response)
+    assert "test-only-user" not in repr(connection)
+    assert "test-only-passphrase" not in repr(connection)
+    connection.close()
+    connection.close()
+    assert connection.authenticated is False
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
+    assert not thread.is_alive()
+    assert received == [
+        b"STARTTLS\r\n",
+        b"GROUP example.group\r\n",
+        b"STAT 10\r\n",
+        b"AUTHINFO USER test-only-user\r\n",
+        b"AUTHINFO PASS test-only-passphrase\r\n",
+        b"DATE\r\n",
+    ]
+    assert server_names == ["news.example"]
+    assert errors == []
+
+
+def test_authenticate_user_can_complete_without_sending_pass(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"281 test-only-user accepted\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    response = connection.authenticate("test-only-user", allow_insecure=True)
+
+    assert response == StatusResponse(281, b"")
+    assert connection.authenticated is True
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
+    connection.close()
+
+
+def test_authenticate_refuses_plaintext_by_default_without_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(RuntimeError, match="authentication requires TLS"):
+        connection.authenticate("test-only-user")
+
+    assert connection.authenticated is False
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_generic_command_cannot_bypass_authentication_security_policy(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ValueError, match=r"AUTHINFO must be sent with authenticate\(\)"):
+        connection._command("authinfo", "PASS", "test-only-password")
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_authenticate_requires_boolean_insecure_override_without_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(TypeError, match="allow_insecure must be bool"):
+        connection.authenticate(
+            "test-only-user",
+            "test-only-password",
+            allow_insecure=1,  # type: ignore[arg-type]
+        )
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_authenticate_user_rejection_preserves_session_and_selection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        b"481 test-only-user rejected\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    _, selection = connection.group("example.group")
+    _, identity = connection.stat(10)
+
+    response = connection.authenticate(
+        "test-only-user", "test-only-password", allow_insecure=True
+    )
+
+    assert response == StatusResponse(481, b"")
+    assert connection.authenticated is False
+    assert connection.selected_group == selection
+    assert connection.current_article == identity
+    assert "test-only-user" not in repr(response)
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"GROUP example.group\r\n"
+        b"STAT 10\r\n"
+        b"AUTHINFO USER test-only-user\r\n"
+        b"DATE\r\n",
+    )
+    connection.close()
+
+
+def test_authenticate_may_retry_after_rejection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"481 authentication rejected\r\n"
+        b"281 authentication accepted\r\n"
+    )
+    connection = connect("news.example")
+
+    rejected = connection.authenticate(
+        "first-test-user", "first-test-password", allow_insecure=True
+    )
+    accepted = connection.authenticate(
+        "second-test-user", "second-test-password", allow_insecure=True
+    )
+
+    assert rejected.code == 481
+    assert accepted.code == 281
+    assert connection.authenticated is True
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"AUTHINFO USER first-test-user\r\n"
+        b"AUTHINFO USER second-test-user\r\n",
+    )
+    connection.close()
+
+
+def test_authenticate_pass_rejection_preserves_session_and_selection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        b"381 password required\r\n"
+        b"481 test-only-password rejected\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    _, selection = connection.group("example.group")
+    _, identity = connection.stat(10)
+
+    response = connection.authenticate(
+        "test-only-user", "test-only-password", allow_insecure=True
+    )
+
+    assert response == StatusResponse(481, b"")
+    assert connection.authenticated is False
+    assert connection.selected_group == selection
+    assert connection.current_article == identity
+    assert "test-only-password" not in repr(response)
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"GROUP example.group\r\n"
+        b"STAT 10\r\n"
+        b"AUTHINFO USER test-only-user\r\n"
+        b"AUTHINFO PASS test-only-password\r\n"
+        b"DATE\r\n",
+    )
+    connection.close()
+
+
+def test_authenticate_allows_fresh_capability_discovery_after_success(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"281 authentication accepted\r\n"
+        b"101 capabilities follow\r\n"
+        b"VERSION 2\r\n"
+        b"READER\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.authenticate(
+        "test-only-user", "test-only-password", allow_insecure=True
+    )
+
+    response, capabilities = connection.capabilities()
+
+    assert response.code == 101
+    assert capabilities == {"VERSION": ("2",), "READER": ()}
+    assert_received(
+        server,
+        b"AUTHINFO USER test-only-user\r\n"
+        b"CAPABILITIES\r\n",
+    )
+    connection.close()
+
+
+def test_authenticate_success_prevents_reauthentication_and_later_starttls(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"281 authentication accepted\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.authenticate(
+        "test-only-user", "test-only-password", allow_insecure=True
+    )
+
+    with pytest.raises(RuntimeError, match="already authenticated"):
+        connection.authenticate(
+            "other-test-user", "other-test-password", allow_insecure=True
+        )
+    with pytest.raises(RuntimeError, match="STARTTLS is unavailable"):
+        connection.starttls(trusted_test_context())
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
+    connection.close()
+
+
+def test_authenticate_accepts_corrected_rfc_credential_octets(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"381 password required\r\n"
+        b"281 authentication accepted\r\n"
+    )
+    connection = connect("news.example")
+
+    response = connection.authenticate(
+        "test\x01-user\x7f-caf\N{LATIN SMALL LETTER E WITH ACUTE}\ufeff",
+        "test\x0b-password",
+        allow_insecure=True,
+    )
+
+    assert response.code == 281
+    assert_received(
+        server,
+        b"AUTHINFO USER test\x01-user\x7f-caf\xc3\xa9\xef\xbb\xbf\r\n"
+        b"AUTHINFO PASS test\x0b-password\r\n",
+    )
+    connection.close()
+
+
+def test_authenticate_preserves_exact_non_utf8_byte_credentials(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"381 password required\r\n"
+        b"281 authentication accepted\r\n"
+    )
+    connection = connect("news.example")
+    username = b"synthetic-\xff-user-\xef\xbb\xbf"
+    password = b"synthetic-\xfe-pass-\x01\x7f"
+
+    response = connection.authenticate(
+        username, password, allow_insecure=True
+    )
+
+    assert response == StatusResponse(281, b"")
+    assert connection.authenticated is True
+    assert repr(username) not in repr(response)
+    assert repr(password) not in repr(response)
+    assert repr(password) not in repr(connection)
+    assert_received(
+        server,
+        b"AUTHINFO USER " + username + b"\r\n"
+        b"AUTHINFO PASS " + password + b"\r\n",
+    )
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [
+        ("", "test-only-password"),
+        (b"", b"test-only-password"),
+        ("test only user", "test-only-password"),
+        (b"test only user", b"test-only-password"),
+        ("test\tuser", "test-only-password"),
+        ("test\r\nDATE", "test-only-password"),
+        ("test\x00user", "test-only-password"),
+        ("test\ud800user", "test-only-password"),
+        ("test-only-user", "test only password"),
+        ("test-only-user", "test\r\nDATE"),
+        ("test-only-user", ""),
+        (b"test-only-user", b""),
+        (b"test-only-user", b"test\x00password"),
+    ],
+)
+def test_authenticate_rejects_invalid_credentials_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+    username: bytes | str,
+    password: bytes | str,
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ValueError) as caught:
+        connection.authenticate(username, password, allow_insecure=True)
+
+    assert repr(username) not in repr(caught.value)
+    assert repr(password) not in repr(caught.value)
+    assert connection.authenticated is False
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_authenticate_password_required_without_password_sends_no_pass(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"381 password required\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(
+        ValueError, match="server requires a password but none was supplied"
+    ) as caught:
+        connection.authenticate(b"synthetic-user", allow_insecure=True)
+
+    assert "synthetic-user" not in repr(caught.value)
+    assert connection.authenticated is False
+    assert connection._command("DATE") == StatusResponse(111, b"20260814120000")
+    assert client.fileno() != -1
+    assert_received(server, b"AUTHINFO USER synthetic-user\r\nDATE\r\n")
+    connection.close()
+
+
+def test_authenticate_enforces_authinfo_argument_octet_limit_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ValueError, match="AUTHINFO arguments exceed 497 octets"):
+        connection.authenticate("u" * 493, "test-only-password", allow_insecure=True)
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_authenticate_accepts_exactly_497_authinfo_argument_octets(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(b"200 server ready\r\n281 authentication accepted\r\n")
+    connection = connect("news.example")
+
+    response = connection.authenticate(
+        "u" * 492, "test-only-password", allow_insecure=True
+    )
+
+    assert response.code == 281
+    assert_received(server, b"AUTHINFO USER " + b"u" * 492 + b"\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize("status", [200, 480])
+def test_authenticate_invalid_user_status_invalidates_connection_without_pass(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        + f"{status} test-only-user unexpected\r\n".encode()
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError) as caught:
+        connection.authenticate(
+            "test-only-user", "test-only-password", allow_insecure=True
+        )
+
+    assert "test-only-user" not in repr(caught.value)
+    assert "test-only-password" not in repr(caught.value)
+    assert connection.authenticated is False
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.authenticate(
+            "test-only-user", "test-only-password", allow_insecure=True
+        )
+    assert_received(server, b"AUTHINFO USER test-only-user\r\n")
+
+
+def test_authenticate_rejects_second_password_continuation_and_closes(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"381 password required\r\n"
+        b"381 test-only-password requested again\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="invalid AUTHINFO PASS response status 381"):
+        connection.authenticate(
+            "test-only-user", "test-only-password", allow_insecure=True
+        )
+
+    assert client.fileno() == -1
+    assert connection.authenticated is False
+    assert_received(
+        server,
+        b"AUTHINFO USER test-only-user\r\n"
+        b"AUTHINFO PASS test-only-password\r\n",
+    )
+
+def test_authenticate_malformed_user_response_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n281 malformed framing\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="invalid response line"):
+        connection.authenticate(
+            "test-only-user", "test-only-password", allow_insecure=True
+        )
+
+    assert client.fileno() == -1
+    assert connection.authenticated is False
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+    assert_received(server, b"AUTHINFO USER test-only-user\r\n")
+
+
+def test_authenticate_user_eof_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.authenticate(
+            "test-only-user", "test-only-password", allow_insecure=True
+        )
+
+    assert client.fileno() == -1
+    assert connection.authenticated is False
+    assert_received(server, b"AUTHINFO USER test-only-user\r\n")
+
+
+def test_authenticate_pass_eof_invalidates_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        b"381 password required\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    server.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.authenticate(
+            "test-only-user", "test-only-password", allow_insecure=True
+        )
+
+    assert client.fileno() == -1
+    assert connection.authenticated is False
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert_received(
+        server,
+        b"GROUP example.group\r\n"
+        b"STAT 10\r\n"
+        b"AUTHINFO USER test-only-user\r\n"
+        b"AUTHINFO PASS test-only-password\r\n",
+    )
