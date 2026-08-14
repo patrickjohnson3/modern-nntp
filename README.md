@@ -1,24 +1,111 @@
 # modern-nntp
 
-`modern-nntp` is a new synchronous NNTP client for Python. It is implemented
-from the protocol specifications, with no dependency on the implementation or
-design of CPython's former `nntplib` module.
-
-The project has a deliberately small scope:
-
-- synchronous, blocking I/O;
-- zero runtime dependencies;
-- protocol behavior derived directly from the RFCs; and
-- a compact API built only as concrete use cases require it.
+`modern-nntp` is a small synchronous NNTP client for Python, implemented from
+the protocol specifications rather than CPython's former `nntplib` module. It
+uses blocking standard-library sockets, keeps protocol payloads byte-oriented,
+and has zero runtime dependencies.
 
 ## Status
 
-The project is at the initial design stage. No client library has been
-implemented yet, and there is no usable public API.
+The project is usable for core reader and posting workflows, but its public API
+is still alpha and may change before the first release. The package version
+remains `0.0.0` until a release policy is chosen.
 
-See [the protocol notes](docs/protocol.md) for the standards that define the
-wire behavior and [the design notes](docs/design.md) for implementation
-principles and initial scope.
+## Development installation
+
+```console
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+```
+
+Python 3.10 or newer is required.
+
+## Minimal usage
+
+```python
+from nntp import connect
+
+with connect("news.example", timeout=10) as client:
+    print(client.greeting.code, client.greeting.remainder)
+    print(client.greeting_allows_posting)
+
+    response, capabilities = client.capabilities()
+    if "STARTTLS" in capabilities:
+        response = client.starttls()  # system trust and hostname verification
+        if response.code == 382:
+            response, capabilities = client.capabilities()
+
+    # Authenticate only when the server requires it and TLS is active:
+    # if client.authenticate("username", "password").code == 281:
+    #     response, capabilities = client.capabilities()
+
+    response, groups = client.list_active()
+    if not groups:
+        raise RuntimeError("server returned no active groups")
+    response, selected = client.group(groups[0].name)
+    response, overview_format = client.list_overview_format()
+    if (
+        selected is not None
+        and selected.estimated_count > 0
+        and overview_format is not None
+    ):
+        first = max(selected.low, 1)
+        last = min(selected.high, first + 9)
+        response, records = client.overview((first, last), overview_format)
+        if records:
+            response, identity, content = client.article(records[0].article_number)
+            if content is not None:
+                with content:
+                    article_bytes = b"".join(content)
+```
+
+Valid server rejections are normally returned as status results. Malformed
+protocol input and transport failures raise exceptions. Status commentary,
+overview values, and article content remain `bytes`; RFC-defined identifiers
+such as group names, capability tokens, and article Message-IDs are `str`.
+
+## Public API
+
+Applications should import from `nntp`. `connect()` returns the central
+`Connection`; `StatusResponse` and `ResponseClass` expose server outcomes.
+`ActiveGroup`, `GroupSelection`, `OverviewFormat`, `OverviewRecord`, and
+`ArticleIdentity` are immutable command results. `ArticleContent` is the
+one-shot line iterator returned by article commands. `GreetingRejected`
+reports a valid server refusal during connection setup, while `ProtocolError`
+reports malformed protocol input. Underscore-prefixed modules and names are
+implementation details.
+
+## Supported operations
+
+- greeting validation, deterministic close, and context-manager ownership;
+- `CAPABILITIES`, `LIST ACTIVE`, `GROUP`, `LIST OVERVIEW.FMT`, and `OVER`;
+- `STAT`, `HEAD`, `BODY`, `ARTICLE`, `NEXT`, and `LAST`;
+- verified `STARTTLS` and `AUTHINFO USER` / `AUTHINFO PASS`; and
+- `POST` for caller-formed canonical CRLF-delimited article bytes.
+
+`STARTTLS` uses system trust, certificate verification, and hostname
+verification by default. Authentication refuses to send credentials over
+plaintext unless the caller explicitly passes `allow_insecure=True`.
+Capabilities must be queried again after STARTTLS or successful authentication.
+
+## Deliberate non-goals
+
+There is no async API, `nntplib` compatibility layer, implicit TLS API, SASL,
+automatic reconnect, article/MIME decoding, threading, subscription or unread
+state, persistence, posting queue, server implementation, or feed protocol.
+
+## Development checks
+
+```console
+python -m ruff check .
+python -m mypy src
+python -m pytest
+python -m build
+```
+
+See [the protocol notes](docs/protocol.md) for standards decisions and
+[the design notes](docs/design.md) for architecture and resource behavior.
 
 ## License
 

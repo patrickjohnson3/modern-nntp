@@ -2,11 +2,11 @@
 
 ## Goals
 
-The project will provide a small, synchronous Python client for ordinary NNTP
+The project provides a small, synchronous Python client for ordinary NNTP
 reader and posting operations. Correct wire behavior, clear failure modes, and
 easy auditing against the RFCs matter more than matching historical APIs.
 
-The library will:
+The library:
 
 - use blocking sockets and the Python standard library;
 - have zero runtime dependencies;
@@ -24,7 +24,7 @@ extensions demonstrate a common need.
 
 ## Implementation shape
 
-Start with the smallest code that can maintain one session correctly. Keep the
+Use the smallest code that can maintain one session correctly. Keep the
 public client, response handling, and protocol exceptions close together until
 their boundaries are demonstrated by working behavior. Split modules only when
 they have distinct responsibilities and tests.
@@ -49,8 +49,11 @@ attempting to resynchronize the stream.
 
 Wire handling is byte-oriented. Command syntax is ASCII, line limits are
 measured in octets, and multiline dot processing happens before data is
-returned to higher layers. Convenience text decoding may be added at a public
-boundary when its encoding and error behavior can be stated explicitly.
+returned to higher layers. The public API decodes only grammar-defined text:
+capability tokens and newsgroup names are validated UTF-8, while protocol
+Message-IDs and overview format descriptors are validated ASCII. Status-line
+commentary, header-derived overview values, and article content remain bytes
+because their text encoding is not reliably determined at this boundary.
 
 Overview field order is explicit input to overview parsing and is not cached:
 RFC 3977 permits `LIST OVERVIEW.FMT` to return different results within one
@@ -95,11 +98,16 @@ identity only after its complete `223` arguments have been validated. The
 server chooses the next or previous existing article; the client performs no
 article-number arithmetic.
 
-Public operations should correspond to NNTP concepts rather than expose raw
-socket manipulation. At the same time, callers need access to the server's
-status code and message when these affect policy or recovery. Exceptions should
-distinguish local misuse, protocol violations, server rejection, and transport
-failure only as those distinctions become actionable.
+The supported API is exported explicitly from the `nntp` package root. Public
+operations correspond to NNTP concepts rather than raw command or multiline
+framing operations; modules and names beginning with an underscore remain
+implementation details. Greeting, selected-group, and current-article state is
+read-only to callers and changes only after validated protocol transitions.
+Callers retain access to status codes and byte commentary when these affect
+policy or recovery. Valid server rejections are returned as status results;
+exceptions distinguish caller misuse, protocol violations, rejected initial
+greetings, transport failure, and unusable connections without a response
+class hierarchy.
 
 Connection ownership must be explicit. A client that opens a socket closes it,
 supports deterministic cleanup through a context manager, and remains safe to
@@ -136,8 +144,9 @@ oversized input, premature EOF, and state changes. Public network services are
 unsuitable for the test suite because their capabilities, policy, and content
 are not deterministic.
 
-Integration tests may cover TLS and authentication against a locally controlled
-server. They should remain separate from fast protocol-unit tests.
+TLS and authentication integration tests use a locally controlled peer and
+remain deterministic. Public-server smoke tests are manual checks and do not
+belong in the normal test suite.
 
 ## Decision rule
 

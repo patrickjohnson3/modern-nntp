@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import nntp._connection as connection_module
-from nntp._connection import (
+from nntp import (
     ActiveGroup,
     ArticleContent,
     ArticleIdentity,
@@ -17,9 +17,9 @@ from nntp._connection import (
     OverviewFormat,
     OverviewRecord,
     ProtocolError,
+    StatusResponse,
     connect,
 )
-from nntp._response import StatusResponse
 
 # This certificate and private key are synthetic, public test fixtures only.
 TLS_CERTIFICATE = Path(__file__).with_name("fixtures") / "starttls-cert.pem"
@@ -120,25 +120,31 @@ def begin_multiline(
     _client, server = socket_pair
     server.sendall(b"200 server ready\r\n190 data follows\r\n" + wire_body)
     connection = connect("news.example")
-    assert connection.command("XBLOCK") == StatusResponse(190, b"data follows")
+    assert connection._command("XBLOCK") == StatusResponse(190, b"data follows")
     return connection
 
 
 OVERVIEW_FIELDS = (
-    b"Subject:",
-    b"From:",
-    b"Date:",
-    b"Message-ID:",
-    b"References:",
-    b":bytes",
-    b":lines",
+    "Subject:",
+    "From:",
+    "Date:",
+    "Message-ID:",
+    "References:",
+    ":bytes",
+    ":lines",
 )
 OVERVIEW_FORMAT = OverviewFormat(OVERVIEW_FIELDS)
-OVERVIEW_FORMAT_BODY = b"\r\n".join(OVERVIEW_FIELDS) + b"\r\n"
+
+
+def encode_overview_format(fields: tuple[str, ...]) -> bytes:
+    return b"\r\n".join(field.encode("ascii") for field in fields) + b"\r\n"
+
+
+OVERVIEW_FORMAT_BODY = encode_overview_format(OVERVIEW_FIELDS)
 
 
 @pytest.mark.parametrize(
-    ("line", "code", "posting_allowed"),
+    ("line", "code", "greeting_allows_posting"),
     [
         (b"200 server ready - posting allowed\r\n", 200, True),
         (b"201 server ready - posting prohibited\r\n", 201, False),
@@ -148,7 +154,7 @@ def test_connect_accepts_service_available_greeting(
     socket_pair: tuple[socket.socket, socket.socket],
     line: bytes,
     code: int,
-    posting_allowed: bool,
+    greeting_allows_posting: bool,
 ) -> None:
     client, server = socket_pair
     server.sendall(line)
@@ -156,7 +162,7 @@ def test_connect_accepts_service_available_greeting(
     connection = connect("news.example")
 
     assert connection.greeting == StatusResponse(code, line[4:-2])
-    assert connection.posting_allowed is posting_allowed
+    assert connection.greeting_allows_posting is greeting_allows_posting
     assert client.fileno() != -1
     connection.close()
 
@@ -304,7 +310,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
     assert connection.current_article is None
     with pytest.raises(RuntimeError, match="TLS is already active"):
         connection.starttls(trusted_test_context())
-    assert connection.command("DATE") == StatusResponse(111, b"20260814120000")
+    assert connection._command("DATE") == StatusResponse(111, b"20260814120000")
     connection.close()
     connection.close()
     thread.join(timeout=5)
@@ -344,7 +350,7 @@ def test_starttls_default_context_verifies_certificates(
     assert connection.selected_group is None
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert received == [b"STARTTLS\r\n"]
@@ -374,7 +380,7 @@ def test_starttls_verifies_original_connection_hostname(
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert received == [b"STARTTLS\r\n"]
@@ -402,7 +408,7 @@ def test_starttls_rejection_preserves_plaintext_connection_and_state(
     assert response == StatusResponse(code, b"TLS unavailable")
     assert connection.selected_group == selection
     assert connection.current_article == identity
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(
         server,
@@ -455,7 +461,7 @@ def test_starttls_malformed_response_invalidates_connection(
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"STARTTLS\r\n")
 
 
@@ -472,7 +478,7 @@ def test_starttls_premature_eof_invalidates_connection(
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"STARTTLS\r\n")
 
 
@@ -499,7 +505,7 @@ def test_starttls_handshake_failure_prevents_plaintext_continuation(
     assert connection.selected_group is None
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"STARTTLS\r\n")
     remaining = bytearray()
     try:
@@ -520,7 +526,7 @@ def test_starttls_rejects_invalid_context_without_writing(
     with pytest.raises(TypeError, match="context must be an ssl.SSLContext"):
         connection.starttls(object())  # type: ignore[arg-type]
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -552,7 +558,7 @@ def test_authenticate_user_pass_over_tls_preserves_selected_article_state(
     assert connection.authenticated is True
     assert connection.selected_group == selection
     assert connection.current_article == identity
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert "test-only-user" not in repr(response)
     assert "test-only-passphrase" not in repr(response)
     assert "test-only-user" not in repr(connection)
@@ -591,7 +597,7 @@ def test_authenticate_user_can_complete_without_sending_pass(
 
     assert response == StatusResponse(281, b"")
     assert connection.authenticated is True
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
     connection.close()
@@ -608,7 +614,7 @@ def test_authenticate_refuses_plaintext_by_default_without_writing(
         connection.authenticate("test-only-user", "test-only-password")
 
     assert connection.authenticated is False
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -622,9 +628,9 @@ def test_generic_command_cannot_bypass_authentication_security_policy(
     connection = connect("news.example")
 
     with pytest.raises(ValueError, match=r"AUTHINFO must be sent with authenticate\(\)"):
-        connection.command("authinfo", "PASS", "test-only-password")
+        connection._command("authinfo", "PASS", "test-only-password")
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -644,7 +650,7 @@ def test_authenticate_requires_boolean_insecure_override_without_writing(
             allow_insecure=1,  # type: ignore[arg-type]
         )
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -674,7 +680,7 @@ def test_authenticate_user_rejection_preserves_session_and_selection(
     assert connection.selected_group == selection
     assert connection.current_article == identity
     assert "test-only-user" not in repr(response)
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(
         server,
@@ -741,7 +747,7 @@ def test_authenticate_pass_rejection_preserves_session_and_selection(
     assert connection.selected_group == selection
     assert connection.current_article == identity
     assert "test-only-password" not in repr(response)
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(
         server,
@@ -774,7 +780,7 @@ def test_authenticate_allows_fresh_capability_discovery_after_success(
     response, capabilities = connection.capabilities()
 
     assert response.code == 101
-    assert capabilities == {b"VERSION": (b"2",), b"READER": ()}
+    assert capabilities == {"VERSION": ("2",), "READER": ()}
     assert_received(
         server,
         b"AUTHINFO USER test-only-user\r\n"
@@ -804,7 +810,7 @@ def test_authenticate_success_prevents_reauthentication_and_later_starttls(
     with pytest.raises(RuntimeError, match="STARTTLS is unavailable"):
         connection.starttls(trusted_test_context())
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
     connection.close()
@@ -865,7 +871,7 @@ def test_authenticate_rejects_invalid_credentials_before_writing(
         assert username not in repr(caught.value)
     assert password not in repr(caught.value)
     assert connection.authenticated is False
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -881,7 +887,7 @@ def test_authenticate_enforces_authinfo_argument_octet_limit_before_writing(
     with pytest.raises(ValueError, match="AUTHINFO arguments exceed 497 octets"):
         connection.authenticate("u" * 493, "test-only-password", allow_insecure=True)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -970,7 +976,7 @@ def test_authenticate_malformed_user_response_invalidates_connection(
     assert client.fileno() == -1
     assert connection.authenticated is False
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"AUTHINFO USER test-only-user\r\n")
 
 
@@ -1032,7 +1038,7 @@ def test_command_writes_crlf_terminated_utf8_and_returns_response(
     server.sendall(b"200 server ready\r\n290 extension succeeded\r\n")
     connection = connect("news.example")
 
-    response = connection.command("XTEST", "first", "caf\N{LATIN SMALL LETTER E WITH ACUTE}")
+    response = connection._command("XTEST", "first", "caf\N{LATIN SMALL LETTER E WITH ACUTE}")
 
     assert_received(server, b"XTEST first caf\xc3\xa9\r\n")
     assert response == StatusResponse(290, b"extension succeeded")
@@ -1046,7 +1052,7 @@ def test_command_without_arguments_writes_keyword_and_crlf(
     server.sendall(b"201 server ready\r\n111 20260813120000\r\n")
     connection = connect("news.example")
 
-    response = connection.command("DATE")
+    response = connection._command("DATE")
 
     assert_received(server, b"DATE\r\n")
     assert response == StatusResponse(111, b"20260813120000")
@@ -1065,10 +1071,10 @@ def test_command_rejects_invalid_keyword_without_writing_or_closing(
     connection = connect("news.example")
 
     with pytest.raises(ValueError):
-        connection.command(keyword)
+        connection._command(keyword)
 
     assert client.fileno() != -1
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert_received(server, b"DATE\r\n")
     connection.close()
 
@@ -1094,10 +1100,10 @@ def test_command_rejects_invalid_argument_without_writing_or_closing(
     connection = connect("news.example")
 
     with pytest.raises(ValueError):
-        connection.command("XTEST", argument)
+        connection._command("XTEST", argument)
 
     assert client.fileno() != -1
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert_received(server, b"DATE\r\n")
     connection.close()
 
@@ -1109,7 +1115,7 @@ def test_command_accepts_exactly_497_argument_octets(
     server.sendall(b"200 server ready\r\n290 accepted\r\n")
     connection = connect("news.example")
 
-    response = connection.command("XAA", "x" * 497)
+    response = connection._command("XAA", "x" * 497)
 
     assert_received(server, b"XAA " + b"x" * 497 + b"\r\n")
     assert response.code == 290
@@ -1127,10 +1133,10 @@ def test_command_rejects_more_than_497_argument_octets_before_writing(
     connection = connect("news.example")
 
     with pytest.raises(ValueError, match="arguments exceed 497 octets"):
-        connection.command("XAA", argument)
+        connection._command("XAA", argument)
 
     assert client.fileno() != -1
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert_received(server, b"DATE\r\n")
     connection.close()
 
@@ -1143,10 +1149,10 @@ def test_command_rejects_line_longer_than_512_octets_before_writing(
     connection = connect("news.example")
 
     with pytest.raises(ValueError, match="command line exceeds 512 octets"):
-        connection.command("X" * 511)
+        connection._command("X" * 511)
 
     assert client.fileno() != -1
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert_received(server, b"DATE\r\n")
     connection.close()
 
@@ -1159,7 +1165,7 @@ def test_command_accepts_exactly_512_octet_line(
     connection = connect("news.example")
     keyword = "X" * 510
 
-    response = connection.command(keyword)
+    response = connection._command(keyword)
 
     assert_received(server, keyword.encode() + b"\r\n")
     assert response.code == 290
@@ -1177,8 +1183,8 @@ def test_command_returns_server_error_without_invalidating_session(
     )
     connection = connect("news.example")
 
-    rejected = connection.command("XUNKNOWN")
-    next_response = connection.command("DATE")
+    rejected = connection._command("XUNKNOWN")
+    next_response = connection._command("DATE")
 
     assert rejected == StatusResponse(500, b"unknown command")
     assert next_response.code == 111
@@ -1194,12 +1200,12 @@ def test_command_returns_400_and_invalidates_session(
     server.sendall(b"200 server ready\r\n400 service discontinued\r\n")
     connection = connect("news.example")
 
-    response = connection.command("XTEST")
+    response = connection._command("XTEST")
 
     assert response == StatusResponse(400, b"service discontinued")
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"XTEST\r\n")
 
 
@@ -1221,11 +1227,11 @@ def test_command_protocol_failure_invalidates_session(
     connection = connect("news.example")
 
     with pytest.raises(ProtocolError, match=message):
-        connection.command("XTEST")
+        connection._command("XTEST")
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"XTEST\r\n")
 
 
@@ -1238,11 +1244,11 @@ def test_command_premature_eof_invalidates_session_after_complete_write(
     connection = connect("news.example")
 
     with pytest.raises(ConnectionError, match="closed before complete response line"):
-        connection.command("XTEST")
+        connection._command("XTEST")
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     assert_received(server, b"XTEST\r\n")
 
 
@@ -1256,11 +1262,11 @@ def test_command_send_failure_invalidates_session(
     server.close()
 
     with pytest.raises(OSError):
-        connection.command("XTEST")
+        connection._command("XTEST")
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
 
 
 def test_read_multiline_returns_dot_unstuffed_body_and_preserves_framing(
@@ -1277,9 +1283,9 @@ def test_read_multiline_returns_dot_unstuffed_body_and_preserves_framing(
     )
     connection = connect("news.example")
 
-    initial = connection.command("XBLOCK")
-    body = connection.read_multiline()
-    following = connection.command("DATE")
+    initial = connection._command("XBLOCK")
+    body = connection._read_multiline()
+    following = connection._command("DATE")
 
     assert initial == StatusResponse(190, b"data follows")
     assert body == b"first line\r\nsecond line\r\n"
@@ -1294,7 +1300,7 @@ def test_read_multiline_accepts_immediate_terminator(
 ) -> None:
     connection = begin_multiline(socket_pair, b".\r\n")
 
-    assert connection.read_multiline() == b""
+    assert connection._read_multiline() == b""
     connection.close()
 
 
@@ -1303,7 +1309,7 @@ def test_read_multiline_preserves_empty_data_line(
 ) -> None:
     connection = begin_multiline(socket_pair, b"\r\n.\r\n")
 
-    assert connection.read_multiline() == b"\r\n"
+    assert connection._read_multiline() == b"\r\n"
     connection.close()
 
 
@@ -1321,7 +1327,7 @@ def test_read_multiline_removes_exactly_one_leading_period(
 ) -> None:
     connection = begin_multiline(socket_pair, wire_body)
 
-    assert connection.read_multiline() == expected
+    assert connection._read_multiline() == expected
     connection.close()
 
 
@@ -1330,7 +1336,7 @@ def test_read_multiline_recognizes_only_exact_terminator_line(
 ) -> None:
     connection = begin_multiline(socket_pair, b".not the terminator\r\n.\r\n")
 
-    assert connection.read_multiline() == b"not the terminator\r\n"
+    assert connection._read_multiline() == b"not the terminator\r\n"
     connection.close()
 
 
@@ -1343,7 +1349,7 @@ def test_read_multiline_handles_partial_socket_reads(
     )
 
     assert (
-        connection.read_multiline()
+        connection._read_multiline()
         == b"a line assembled from many one-octet reads\r\n"
     )
     connection.close()
@@ -1355,7 +1361,7 @@ def test_read_multiline_data_line_is_not_limited_to_512_octets(
     payload = b"x" * 4096
     connection = begin_multiline(socket_pair, payload + b"\r\n.\r\n")
 
-    assert connection.read_multiline() == payload + b"\r\n"
+    assert connection._read_multiline() == payload + b"\r\n"
     connection.close()
 
 
@@ -1365,7 +1371,7 @@ def test_read_multiline_preserves_arbitrary_legal_payload_octets(
     payload = bytes(octet for octet in range(1, 256) if octet not in (0x0A, 0x0D))
     connection = begin_multiline(socket_pair, payload + b"\r\n.\r\n")
 
-    body = connection.read_multiline()
+    body = connection._read_multiline()
 
     assert body == payload + b"\r\n"
     with pytest.raises(UnicodeDecodeError):
@@ -1390,13 +1396,13 @@ def test_read_multiline_malformed_line_invalidates_connection(
     connection = begin_multiline(socket_pair, wire_body)
 
     with pytest.raises(ProtocolError, match=message):
-        connection.read_multiline()
+        connection._read_multiline()
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.read_multiline()
+        connection._read_multiline()
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
 
 
 def test_read_multiline_eof_before_terminator_invalidates_connection(
@@ -1408,14 +1414,14 @@ def test_read_multiline_eof_before_terminator_invalidates_connection(
     )
     server.shutdown(socket.SHUT_WR)
     connection = connect("news.example")
-    assert connection.command("XBLOCK").code == 190
+    assert connection._command("XBLOCK").code == 190
 
     with pytest.raises(ConnectionError, match="closed before complete response line"):
-        connection.read_multiline()
+        connection._read_multiline()
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.read_multiline()
+        connection._read_multiline()
     assert_received(server, b"XBLOCK\r\n")
 
 
@@ -1427,10 +1433,10 @@ def test_read_multiline_transport_failure_invalidates_connection(
     client.close()
 
     with pytest.raises(OSError):
-        connection.read_multiline()
+        connection._read_multiline()
 
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.read_multiline()
+        connection._read_multiline()
 
 
 def test_capabilities_sends_command_and_parses_normal_response(
@@ -1451,9 +1457,9 @@ def test_capabilities_sends_command_and_parses_normal_response(
 
     assert response == StatusResponse(101, b"Capability list follows")
     assert capabilities == {
-        b"VERSION": (b"2",),
-        b"READER": (),
-        b"POST": (),
+        "VERSION": ("2",),
+        "READER": (),
+        "POST": (),
     }
     assert_received(server, b"CAPABILITIES\r\n")
     connection.close()
@@ -1477,9 +1483,9 @@ def test_capabilities_preserves_arguments_and_accepts_space_or_tab_separators(
 
     _response, capabilities = connection.capabilities()
 
-    assert capabilities[b"VERSION"] == (b"2", b"3")
-    assert capabilities[b"LIST"] == (b"ACTIVE", b"NEWSGROUPS")
-    assert capabilities[b"IMPLEMENTATION"] == (implementation,)
+    assert capabilities["VERSION"] == ("2", "3")
+    assert capabilities["LIST"] == ("ACTIVE", "NEWSGROUPS")
+    assert capabilities["IMPLEMENTATION"] == (implementation.decode(),)
     connection.close()
 
 
@@ -1500,9 +1506,9 @@ def test_capabilities_normalizes_names_but_preserves_argument_case(
     _response, capabilities = connection.capabilities()
 
     assert capabilities == {
-        b"VERSION": (b"2",),
-        b"READER": (),
-        b"LIST": (b"active", b"NeWsGrOuPs"),
+        "VERSION": ("2",),
+        "READER": (),
+        "LIST": ("active", "NeWsGrOuPs"),
     }
     connection.close()
 
@@ -1523,7 +1529,7 @@ def test_capabilities_ignores_reserved_nonletter_line(
 
     _response, capabilities = connection.capabilities()
 
-    assert capabilities == {b"VERSION": (b"2",), b"READER": ()}
+    assert capabilities == {"VERSION": ("2",), "READER": ()}
     connection.close()
 
 
@@ -1542,7 +1548,7 @@ def test_capabilities_rejects_empty_list_without_losing_framing(
     with pytest.raises(ProtocolError, match="does not contain VERSION"):
         connection.capabilities()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
     connection.close()
@@ -1579,7 +1585,7 @@ def test_capabilities_rejects_malformed_line_without_losing_framing(
     with pytest.raises(ProtocolError, match=message):
         connection.capabilities()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
     connection.close()
@@ -1625,7 +1631,7 @@ def test_capabilities_rejects_duplicate_names_case_insensitively(
     with pytest.raises(ProtocolError, match="duplicate label"):
         connection.capabilities()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -1645,7 +1651,7 @@ def test_capabilities_returns_rejection_without_reading_multiline_body(
 
     assert response == StatusResponse(403, b"capability lookup unavailable")
     assert capabilities == {}
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
     connection.close()
@@ -1692,10 +1698,10 @@ def test_capabilities_fetches_current_list_on_every_call(
     _first_response, first = connection.capabilities()
     _second_response, second = connection.capabilities()
 
-    assert b"READER" in first
-    assert b"STARTTLS" not in first
-    assert b"STARTTLS" in second
-    assert b"READER" not in second
+    assert "READER" in first
+    assert "STARTTLS" not in first
+    assert "STARTTLS" in second
+    assert "READER" not in second
     assert_received(server, b"CAPABILITIES\r\nCAPABILITIES\r\n")
     connection.close()
 
@@ -1717,14 +1723,14 @@ def test_list_active_sends_command_and_parses_multiple_groups(
 
     assert response == StatusResponse(215, b"list of newsgroups follows")
     assert groups == (
-        ActiveGroup(b"comp.lang.python", 123, 100, b"y"),
-        ActiveGroup(b"example.moderated", 9, 10, b"m"),
+        ActiveGroup("comp.lang.python", 123, 100, "y"),
+        ActiveGroup("example.moderated", 9, 10, "m"),
     )
     assert_received(server, b"LIST ACTIVE\r\n")
     connection.close()
 
 
-def test_list_active_preserves_one_utf8_group_name_as_bytes(
+def test_list_active_decodes_one_utf8_group_name(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     _client, server = socket_pair
@@ -1739,8 +1745,8 @@ def test_list_active_preserves_one_utf8_group_name_as_bytes(
 
     _response, groups = connection.list_active()
 
-    assert groups == (ActiveGroup(group_name, 42, 1, b"n"),)
-    assert isinstance(groups[0].name, bytes)
+    assert groups == (ActiveGroup(group_name.decode(), 42, 1, "n"),)
+    assert isinstance(groups[0].name, str)
     connection.close()
 
 
@@ -1780,7 +1786,7 @@ def test_list_active_accepts_standard_and_private_statuses(
 
     _response, groups = connection.list_active()
 
-    assert groups == (ActiveGroup(b"example.group", 1, 1, status),)
+    assert groups == (ActiveGroup("example.group", 1, 1, status.decode()),)
     connection.close()
 
 
@@ -1801,9 +1807,9 @@ def test_list_active_accepts_article_number_boundaries_and_empty_water_marks(
     _response, groups = connection.list_active()
 
     assert groups == (
-        ActiveGroup(b"zero.group", 0, 0, b"y"),
-        ActiveGroup(b"maximum.group", 9_999_999_999_999_999, 1, b"n"),
-        ActiveGroup(b"empty.group", 7, 8, b"m"),
+        ActiveGroup("zero.group", 0, 0, "y"),
+        ActiveGroup("maximum.group", 9_999_999_999_999_999, 1, "n"),
+        ActiveGroup("empty.group", 7, 8, "m"),
     )
     connection.close()
 
@@ -1837,7 +1843,7 @@ def test_list_active_rejects_malformed_group_name_without_losing_framing(
     with pytest.raises(ProtocolError, match="group name has invalid syntax"):
         connection.list_active()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
     connection.close()
@@ -1943,7 +1949,7 @@ def test_list_active_returns_rejection_without_reading_body_or_closing(
 
     assert response == StatusResponse(503, b"active list unavailable")
     assert groups == ()
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
     connection.close()
@@ -1983,7 +1989,7 @@ def test_group_sends_command_and_parses_realistic_selection(
     response, selection = connection.group("misc.test")
 
     expected = GroupSelection(
-        name=b"misc.test",
+        name="misc.test",
         estimated_count=123,
         low=234,
         high=567,
@@ -1997,7 +2003,7 @@ def test_group_sends_command_and_parses_realistic_selection(
     connection.close()
 
 
-def test_group_preserves_server_returned_canonical_name_as_bytes(
+def test_group_decodes_server_returned_canonical_name(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     _client, server = socket_pair
@@ -2013,9 +2019,9 @@ def test_group_preserves_server_returned_canonical_name_as_bytes(
 
     _response, selection = connection.group(requested)
 
-    assert selection == GroupSelection(canonical, 10, 1, 10)
-    assert selection.name != requested.encode()
-    assert isinstance(selection.name, bytes)
+    assert selection == GroupSelection(canonical.decode(), 10, 1, 10)
+    assert selection.name != requested
+    assert isinstance(selection.name, str)
     assert_received(server, b"GROUP " + requested.encode() + b"\r\n")
     connection.close()
 
@@ -2042,7 +2048,7 @@ def test_group_accepts_all_empty_group_representations(
 
     _response, selection = connection.group("empty.group")
 
-    assert selection == GroupSelection(b"empty.group", estimated_count, low, high)
+    assert selection == GroupSelection("empty.group", estimated_count, low, high)
     connection.close()
 
 
@@ -2182,7 +2188,7 @@ def test_group_rejects_invalid_requested_name_without_writing_or_changing_state(
         connection.group(invalid_name)
 
     assert connection.selected_group == existing
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"GROUP existing.group\r\nDATE\r\n")
     connection.close()
@@ -2206,7 +2212,7 @@ def test_group_rejection_preserves_response_connection_and_prior_selection(
     assert response == StatusResponse(411, b"requested.group is unknown")
     assert selection is None
     assert connection.selected_group == existing
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(
         server,
@@ -2313,8 +2319,8 @@ def test_capabilities_preserves_overview_advertisements_for_feature_checks(
 
     _response, capabilities = connection.capabilities()
 
-    assert capabilities[b"OVER"] == (b"MSGID",)
-    assert b"OVERVIEW.FMT" in capabilities[b"LIST"]
+    assert capabilities["OVER"] == ("MSGID",)
+    assert "OVERVIEW.FMT" in capabilities["LIST"]
     connection.close()
 
 
@@ -2322,12 +2328,12 @@ def test_list_overview_format_discovers_required_and_additional_fields(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     _client, server = socket_pair
-    fields = OVERVIEW_FIELDS + (b"Xref:full", b":x-score")
+    fields = OVERVIEW_FIELDS + ("Xref:full", ":x-score")
     server.sendall(
         b"200 server ready\r\n"
         b"215 Overview format follows\r\n"
-        + b"\r\n".join(fields)
-        + b"\r\n.\r\n"
+        + encode_overview_format(fields)
+        + b".\r\n"
     )
     connection = connect("news.example")
 
@@ -2344,19 +2350,19 @@ def test_list_overview_format_accepts_case_and_legacy_metadata_names(
 ) -> None:
     _client, server = socket_pair
     fields = (
-        b"subject:",
-        b"FROM:",
-        b"Date:",
-        b"message-id:",
-        b"References:",
-        b"Bytes:",
-        b"Lines:",
-        b"Xref:FULL",
+        "subject:",
+        "FROM:",
+        "Date:",
+        "message-id:",
+        "References:",
+        "Bytes:",
+        "Lines:",
+        "Xref:FULL",
     )
     server.sendall(
         b"200 server ready\r\n215 format follows\r\n"
-        + b"\r\n".join(fields)
-        + b"\r\n.\r\n"
+        + encode_overview_format(fields)
+        + b".\r\n"
     )
     connection = connect("news.example")
 
@@ -2410,7 +2416,7 @@ def test_list_overview_format_rejects_malformed_format_after_consuming_body(
     with pytest.raises(ProtocolError, match=message):
         connection.list_overview_format()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
     connection.close()
@@ -2431,7 +2437,7 @@ def test_list_overview_format_returns_rejection_without_reading_a_body(
 
     assert response == StatusResponse(503, b"overview database unavailable")
     assert overview_format is None
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
     connection.close()
@@ -2456,7 +2462,7 @@ def test_list_overview_format_is_discovered_afresh_on_each_call(
     _second_response, second = connection.list_overview_format()
 
     assert first == OVERVIEW_FORMAT
-    assert second == OverviewFormat(OVERVIEW_FIELDS + (b"Xref:full",))
+    assert second == OverviewFormat(OVERVIEW_FIELDS + ("Xref:full",))
     assert_received(server, b"LIST OVERVIEW.FMT\r\nLIST OVERVIEW.FMT\r\n")
     connection.close()
 
@@ -2465,13 +2471,13 @@ def test_overview_discovers_format_then_parses_multiple_range_records(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     _client, server = socket_pair
-    fields = OVERVIEW_FIELDS + (b"Xref:full", b":x-score")
+    fields = OVERVIEW_FIELDS + ("Xref:full", ":x-score")
     server.sendall(
         b"200 server ready\r\n"
         b"211 2 10 12 example.group\r\n"
         b"215 format follows\r\n"
-        + b"\r\n".join(fields)
-        + b"\r\n.\r\n"
+        + encode_overview_format(fields)
+        + b".\r\n"
         b"224 overview follows\r\n"
         b"10\tFirst subject\tAlice <alice@example>\t1 Jan 2026 00:00:00 +0000\t"
         b"<first@example>\t\t123\t4\tXref: news.example example.group:10\t"
@@ -2500,8 +2506,8 @@ def test_overview_discovers_format_then_parses_multiple_range_records(
             byte_count=123,
             line_count=4,
             additional=(
-                (b"Xref:full", b"Xref: news.example example.group:10"),
-                (b":x-score", b":x-score 9"),
+                ("Xref:full", b"Xref: news.example example.group:10"),
+                (":x-score", b":x-score 9"),
             ),
         ),
         OverviewRecord(
@@ -2514,8 +2520,8 @@ def test_overview_discovers_format_then_parses_multiple_range_records(
             byte_count=456,
             line_count=8,
             additional=(
-                (b"Xref:full", b"Xref: news.example example.group:12"),
-                (b":x-score", b":x-score 7"),
+                ("Xref:full", b"Xref: news.example example.group:12"),
+                (":x-score", b":x-score 7"),
             ),
         ),
     )
@@ -2573,7 +2579,7 @@ def test_overview_pads_omitted_trailing_additional_fields(
 ) -> None:
     _client, server = socket_pair
     overview_format = OverviewFormat(
-        OVERVIEW_FIELDS + (b"Xref:full", b":x-score")
+        OVERVIEW_FIELDS + ("Xref:full", ":x-score")
     )
     server.sendall(
         b"200 server ready\r\n"
@@ -2597,7 +2603,7 @@ def test_overview_pads_omitted_trailing_additional_fields(
             references=b"",
             byte_count=0,
             line_count=0,
-            additional=((b"Xref:full", b""), (b":x-score", b"")),
+            additional=(("Xref:full", b""), (":x-score", b"")),
         ),
     )
     connection.close()
@@ -2646,7 +2652,7 @@ def test_overview_rejects_invalid_target_before_writing(
     with pytest.raises((TypeError, ValueError), match="article|target|range"):
         connection.overview(target, OVERVIEW_FORMAT)  # type: ignore[arg-type]
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert connection.selected_group is not None
     assert client.fileno() != -1
     assert_received(server, b"GROUP example.group\r\nDATE\r\n")
@@ -2663,7 +2669,7 @@ def test_overview_requires_a_selected_group_before_writing(
     with pytest.raises(ValueError, match="no newsgroup is selected"):
         connection.overview(1, OVERVIEW_FORMAT)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -2712,7 +2718,7 @@ def test_overview_rejects_malformed_record_after_consuming_block(
     with pytest.raises(ProtocolError, match=message):
         connection.overview(1, OVERVIEW_FORMAT)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert connection.selected_group is not None
     assert client.fileno() != -1
     assert_received(server, b"GROUP example.group\r\nOVER 1\r\nDATE\r\n")
@@ -2723,7 +2729,7 @@ def test_overview_rejects_additional_value_that_does_not_match_format(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     client, server = socket_pair
-    overview_format = OverviewFormat(OVERVIEW_FIELDS + (b"Xref:full",))
+    overview_format = OverviewFormat(OVERVIEW_FIELDS + ("Xref:full",))
     server.sendall(
         b"200 server ready\r\n"
         b"211 1 1 1 example.group\r\n"
@@ -2739,7 +2745,7 @@ def test_overview_rejects_additional_value_that_does_not_match_format(
     with pytest.raises(ProtocolError, match="invalid additional field value"):
         connection.overview(1, overview_format)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -2804,7 +2810,7 @@ def test_overview_represents_protocol_valid_empty_range_with_423_rejection(
     assert response == StatusResponse(423, b"no articles in that range")
     assert records == ()
     assert connection.selected_group == selected
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"GROUP example.group\r\nOVER 99-100\r\nDATE\r\n")
     connection.close()
@@ -2827,7 +2833,7 @@ def test_overview_rejects_empty_success_block_without_losing_framing(
     with pytest.raises(ProtocolError, match="contains no records"):
         connection.overview((99, 100), OVERVIEW_FORMAT)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -2850,7 +2856,7 @@ def test_overview_412_clears_stale_group_but_keeps_connection_usable(
     assert response == StatusResponse(412, b"no newsgroup selected")
     assert records == ()
     assert connection.selected_group is None
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -2893,7 +2899,7 @@ def test_stat_current_article_returns_identity_and_confirms_current_state(
 
     response, identity = connection.stat()
 
-    expected = ArticleIdentity(40, b"<article.40@example>")
+    expected = ArticleIdentity(40, "<article.40@example>")
     assert response == StatusResponse(
         223, b"40 <article.40@example> article exists"
     )
@@ -2917,7 +2923,7 @@ def test_stat_article_number_changes_current_article(
 
     _response, identity = connection.stat(42)
 
-    assert identity == ArticleIdentity(42, b"<article.42@example>")
+    assert identity == ArticleIdentity(42, "<article.42@example>")
     assert connection.current_article == identity
     assert_received(server, b"GROUP example.group\r\nSTAT 42\r\n")
     connection.close()
@@ -2935,7 +2941,7 @@ def test_stat_message_id_needs_no_group_and_does_not_select_an_article(
 
     _response, identity = connection.stat("<article@example>")
 
-    assert identity == ArticleIdentity(0, b"<article@example>")
+    assert identity == ArticleIdentity(0, "<article@example>")
     assert connection.selected_group is None
     assert connection.current_article is None
     assert_received(server, b"STAT <article@example>\r\n")
@@ -2952,7 +2958,7 @@ def test_stat_accepts_maximum_length_protocol_message_id(
 
     _response, identity = connection.stat(message_id.decode("ascii"))
 
-    assert identity == ArticleIdentity(0, message_id)
+    assert identity == ArticleIdentity(0, message_id.decode("ascii"))
     assert_received(server, b"STAT " + message_id + b"\r\n")
     connection.close()
 
@@ -2974,7 +2980,7 @@ def test_message_id_form_preserves_existing_current_article(
 
     _response, identity = connection.stat("<other@example>")
 
-    assert identity == ArticleIdentity(41, b"<other@example>")
+    assert identity == ArticleIdentity(41, "<other@example>")
     assert connection.current_article == current
     connection.close()
 
@@ -3039,7 +3045,7 @@ def test_head_returns_only_dot_unstuffed_header_lines(
     response, identity, content = connection.head(7)
 
     assert response.code == 221
-    assert identity == ArticleIdentity(7, b"<article.7@example>")
+    assert identity == ArticleIdentity(7, "<article.7@example>")
     assert isinstance(content, ArticleContent)
     assert b"".join(content) == (
         b"Subject: Example\r\nMessage-ID: <article.7@example>\r\n"
@@ -3066,7 +3072,7 @@ def test_body_preserves_arbitrary_octets_and_dot_unstuffs_lines(
 
     _response, identity, content = connection.body()
 
-    assert identity == ArticleIdentity(7, b"<article.7@example>")
+    assert identity == ArticleIdentity(7, "<article.7@example>")
     assert content is not None
     body = b"".join(content)
     assert body == (
@@ -3098,7 +3104,7 @@ def test_article_preserves_headers_separator_and_body(
 
     _response, identity, content = connection.article()
 
-    assert identity == ArticleIdentity(7, b"<article.7@example>")
+    assert identity == ArticleIdentity(7, "<article.7@example>")
     assert content is not None
     assert b"".join(content) == (
         b"Subject: Example\r\n"
@@ -3128,7 +3134,7 @@ def test_body_accepts_protocol_valid_empty_body(
     assert content is not None
     with content:
         assert tuple(content) == ()
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -3175,10 +3181,10 @@ def test_connection_rejects_commands_until_article_content_is_consumed(
     assert content is not None
 
     with pytest.raises(RuntimeError, match="fully consumed"):
-        connection.command("DATE")
+        connection._command("DATE")
 
     assert b"".join(content) == b"body\r\n"
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"GROUP example.group\r\nBODY\r\nDATE\r\n")
     connection.close()
@@ -3207,7 +3213,7 @@ def test_closing_unconsumed_article_content_invalidates_connection(
     assert connection.selected_group is None
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
     with pytest.raises(ConnectionError, match="stream is closed"):
         next(content)
 
@@ -3296,7 +3302,7 @@ def test_article_commands_reject_invalid_requested_message_id_before_writing(
     with pytest.raises(ValueError, match="Message-ID"):
         connection.stat(message_id)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -3318,7 +3324,7 @@ def test_article_commands_reject_invalid_article_number_before_writing(
     with pytest.raises((TypeError, ValueError), match="article"):
         connection.stat(article_number)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
@@ -3339,7 +3345,7 @@ def test_article_number_and_current_forms_require_selected_group_before_writing(
     with pytest.raises(ValueError, match="no newsgroup is selected"):
         method(target)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -3367,7 +3373,7 @@ def test_valid_article_rejection_preserves_connection_and_current_article(
     assert identity is None
     assert content is None
     assert connection.current_article == current
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -3394,7 +3400,7 @@ def test_article_412_clears_group_and_current_article_but_keeps_connection(
     assert content is None
     assert connection.selected_group is None
     assert connection.current_article is None
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -3422,7 +3428,7 @@ def test_article_current_failure_clears_identity_but_preserves_selected_group(
     assert identity is None
     assert connection.selected_group == selected_group
     assert connection.current_article is None
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -3495,7 +3501,7 @@ def test_next_moves_to_server_selected_noncontiguous_article_after_group(
 
     response, identity = connection.next()
 
-    expected = ArticleIdentity(17, b"<article.17@example>")
+    expected = ArticleIdentity(17, "<article.17@example>")
     assert response == StatusResponse(
         223, b"17 <article.17@example> article found"
     )
@@ -3522,7 +3528,7 @@ def test_last_moves_to_server_selected_noncontiguous_article(
 
     response, identity = connection.last()
 
-    expected = ArticleIdentity(11, b"<article.11@example>")
+    expected = ArticleIdentity(11, "<article.11@example>")
     assert response == StatusResponse(223, b"11 <article.11@example> article found")
     assert identity == expected
     assert connection.current_article == expected
@@ -3650,7 +3656,7 @@ def test_navigation_rejection_preserves_state_and_connection(
     assert identity is None
     assert connection.selected_group == selected_group
     assert connection.current_article == current_article
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     connection.close()
 
@@ -3666,7 +3672,7 @@ def test_navigation_requires_selected_group_without_writing(
     with pytest.raises(ValueError, match="no newsgroup is selected"):
         getattr(connection, method_name)()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -3688,7 +3694,7 @@ def test_navigation_rejects_known_empty_group_without_writing(
     with pytest.raises(ValueError, match="no current article is selected"):
         getattr(connection, method_name)()
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"GROUP empty.group\r\nDATE\r\n")
     connection.close()
@@ -3816,7 +3822,7 @@ def test_post_initial_rejection_sends_no_article_and_preserves_connection(
 
     assert initial == StatusResponse(440, b"posting not permitted")
     assert final is None
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"POST\r\nDATE\r\n")
     connection.close()
@@ -3847,7 +3853,7 @@ def test_post_final_rejection_preserves_connection_and_selection_state(
     assert final == StatusResponse(441, b"posting failed")
     assert connection.selected_group == selected_group
     assert connection.current_article == current_article
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(
         server,
@@ -3880,7 +3886,7 @@ def test_post_final_400_returns_status_and_closes_connection(
     assert client.fileno() == -1
     assert_received(server, b"POST\r\n" + article + b".\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
 
 
 def test_post_accepts_maximum_logical_line_before_dot_stuffing(
@@ -3916,7 +3922,7 @@ def test_post_rejects_oversized_line_before_sending_post(
     with pytest.raises(ValueError, match="exceeds 998 octets"):
         connection.post(article)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -3946,7 +3952,7 @@ def test_post_rejects_malformed_article_before_writing(
     with pytest.raises(ValueError, match=message):
         connection.post(article)
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
     connection.close()
@@ -3963,7 +3969,7 @@ def test_post_requires_bytes_article(
     with pytest.raises(TypeError, match="article must be bytes"):
         connection.post(article)  # type: ignore[arg-type]
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert_received(server, b"DATE\r\n")
     connection.close()
 
@@ -3976,9 +3982,9 @@ def test_generic_command_cannot_enter_post_continuation_state(
     connection = connect("news.example")
 
     with pytest.raises(ValueError, match=r"POST must be sent with post\(\)"):
-        connection.command("post")
+        connection._command("post")
 
-    assert connection.command("DATE").code == 111
+    assert connection._command("DATE").code == 111
     assert_received(server, b"DATE\r\n")
     connection.close()
 
@@ -4015,7 +4021,7 @@ def test_post_eof_after_article_transmission_invalidates_connection(
     assert client.fileno() == -1
     assert_received(server, b"POST\r\n" + article + b".\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
 
 
 def test_post_malformed_final_response_invalidates_connection(
@@ -4030,7 +4036,7 @@ def test_post_malformed_final_response_invalidates_connection(
 
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")
 
 
 @pytest.mark.parametrize(
@@ -4102,4 +4108,4 @@ def test_post_partial_article_send_failure_invalidates_connection(
     assert client.fileno() == -1
     assert_received(server, b"POST\r\nSubj")
     with pytest.raises(ConnectionError, match="connection is closed"):
-        connection.command("DATE")
+        connection._command("DATE")

@@ -1,6 +1,7 @@
 import pytest
 
-from nntp._response import ResponseClass, StatusResponse, parse_status_line
+from nntp import ResponseClass, StatusResponse
+from nntp._response import parse_status_line
 
 
 @pytest.mark.parametrize(

@@ -38,17 +38,17 @@ class GreetingRejected(Exception):
 class ActiveGroup:
     """One entry from an NNTP active newsgroup list."""
 
-    name: bytes
+    name: str
     high: int
     low: int
-    status: bytes
+    status: str
 
 
 @dataclass(frozen=True, slots=True)
 class GroupSelection:
     """Summary returned after successfully selecting a newsgroup."""
 
-    name: bytes
+    name: str
     estimated_count: int
     low: int
     high: int
@@ -58,7 +58,7 @@ class GroupSelection:
 class OverviewFormat:
     """The field order advertised by ``LIST OVERVIEW.FMT``."""
 
-    fields: tuple[bytes, ...]
+    fields: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +73,7 @@ class OverviewRecord:
     references: bytes
     byte_count: int
     line_count: int
-    additional: tuple[tuple[bytes, bytes], ...]
+    additional: tuple[tuple[str, bytes], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +81,7 @@ class ArticleIdentity:
     """Identity returned for a successfully located article."""
 
     article_number: int
-    message_id: bytes
+    message_id: str
 
 
 class ArticleContent(Iterator[bytes]):
@@ -156,21 +156,36 @@ class Connection:
         self._host = host
         self._tls_active = False
         self._authenticated = False
-        self.greeting = greeting
-        self.selected_group: GroupSelection | None = None
-        self.current_article: ArticleIdentity | None = None
+        self._greeting = greeting
+        self._selected_group: GroupSelection | None = None
+        self._current_article: ArticleIdentity | None = None
 
     @property
-    def posting_allowed(self) -> bool:
-        """Whether the initial greeting permits posting."""
-        return self.greeting.code == 200
+    def greeting(self) -> StatusResponse:
+        """The server's accepted initial greeting."""
+        return self._greeting
+
+    @property
+    def greeting_allows_posting(self) -> bool:
+        """Whether the initial greeting advertised posting availability."""
+        return self._greeting.code == 200
+
+    @property
+    def selected_group(self) -> GroupSelection | None:
+        """The currently selected group, if known."""
+        return self._selected_group
+
+    @property
+    def current_article(self) -> ArticleIdentity | None:
+        """The server's current article, if known."""
+        return self._current_article
 
     @property
     def authenticated(self) -> bool:
         """Whether AUTHINFO authentication has succeeded in this session."""
         return self._authenticated
 
-    def command(self, keyword: str, *arguments: str) -> StatusResponse:
+    def _command(self, keyword: str, *arguments: str) -> StatusResponse:
         """Send one command and receive its initial response line."""
         if isinstance(keyword, str) and keyword.upper() == "AUTHINFO":
             raise ValueError("AUTHINFO must be sent with authenticate()")
@@ -279,7 +294,7 @@ class Connection:
             raise TypeError("context must be an ssl.SSLContext")
 
         tls_context = context if context is not None else ssl.create_default_context()
-        response = self.command("STARTTLS")
+        response = self._command("STARTTLS")
         if response.code != 382:
             # RFC 4642 section 2.2.1 expressly prohibits these otherwise
             # generic authentication/security responses for STARTTLS.
@@ -310,28 +325,28 @@ class Connection:
         self._authenticated = False
         # A successful handshake resets NNTP to immediately after the greeting.
         # Capabilities are not cached, so only selection state needs clearing.
-        self.selected_group = None
-        self.current_article = None
+        self._selected_group = None
+        self._current_article = None
         return response
 
     def capabilities(
         self,
-    ) -> tuple[StatusResponse, dict[bytes, tuple[bytes, ...]]]:
+    ) -> tuple[StatusResponse, dict[str, tuple[str, ...]]]:
         """Request and parse the server's current capability list."""
-        response = self.command("CAPABILITIES")
+        response = self._command("CAPABILITIES")
         if response.code != 101:
             return response, {}
 
-        body = self.read_multiline()
+        body = self._read_multiline()
         return response, _parse_capability_list(body)
 
     def list_active(self) -> tuple[StatusResponse, tuple[ActiveGroup, ...]]:
         """Request and parse the server's active newsgroup list."""
-        response = self.command("LIST", "ACTIVE")
+        response = self._command("LIST", "ACTIVE")
         if response.code != 215:
             return response, ()
 
-        body = self.read_multiline()
+        body = self._read_multiline()
         return response, _parse_active_group_list(body)
 
     def group(self, name: str) -> tuple[StatusResponse, GroupSelection | None]:
@@ -345,7 +360,7 @@ class Connection:
         if not _is_newsgroup_name(encoded_name):
             raise ValueError("newsgroup name has invalid syntax")
 
-        response = self.command("GROUP", name)
+        response = self._command("GROUP", name)
         if response.code != 211:
             return response, None
 
@@ -357,10 +372,10 @@ class Connection:
             self.close()
             raise
 
-        self.selected_group = selection
+        self._selected_group = selection
         # GROUP resets the server's current article, but its 211 response does
         # not identify that article reliably for every legal empty-group form.
-        self.current_article = None
+        self._current_article = None
         return response, selection
 
     def article(
@@ -399,11 +414,11 @@ class Connection:
         self,
     ) -> tuple[StatusResponse, OverviewFormat | None]:
         """Request the server's current overview field order."""
-        response = self.command("LIST", "OVERVIEW.FMT")
+        response = self._command("LIST", "OVERVIEW.FMT")
         if response.code != 215:
             return response, None
 
-        body = self.read_multiline()
+        body = self._read_multiline()
         return response, _parse_overview_format(body)
 
     def overview(
@@ -420,13 +435,13 @@ class Connection:
             raise TypeError("overview format must be OverviewFormat")
 
         argument = _format_overview_target(target)
-        response = self.command("OVER", argument)
+        response = self._command("OVER", argument)
         if response.code != 224:
             # RFC 3977 section 8.3.2: 412 confirms that the server no longer
             # has a valid selected group, even if local state said otherwise.
             if response.code == 412:
-                self.selected_group = None
-                self.current_article = None
+                self._selected_group = None
+                self._current_article = None
             return response, ()
 
         sock = self._socket
@@ -474,7 +489,7 @@ class Connection:
             raise ProtocolError("successful OVER response contains no records")
         return response, tuple(records)
 
-    def read_multiline(self) -> bytes:
+    def _read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
         sock = self._socket
         if sock is None:
@@ -494,8 +509,8 @@ class Connection:
         self._socket = None
         self._tls_active = False
         self._authenticated = False
-        self.selected_group = None
-        self.current_article = None
+        self._selected_group = None
+        self._current_article = None
         article_content = self._article_content
         self._article_content = None
         if article_content is not None:
@@ -566,7 +581,7 @@ class Connection:
         if requested_message_id is None and self.selected_group is None:
             raise ValueError("no newsgroup is selected")
 
-        response = self.command(keyword, *(() if argument is None else (argument,)))
+        response = self._command(keyword, *(() if argument is None else (argument,)))
         if response.code != success_code:
             if response.classification.value not in (4, 5):
                 self.close()
@@ -608,7 +623,7 @@ class Connection:
         # RFC 3977 section 6.2.1: numeric forms change the current article;
         # Message-ID forms never do, even when the server returns a number.
         if requested_message_id is None:
-            self.current_article = identity
+            self._current_article = identity
         return response, identity
 
     def _navigate_article(
@@ -624,7 +639,7 @@ class Connection:
         if previous is None and selection.estimated_count == 0:
             raise ValueError("no current article is selected")
 
-        response = self.command(keyword)
+        response = self._command(keyword)
         if response.code != 223:
             if response.classification.value not in (4, 5):
                 self.close()
@@ -649,7 +664,7 @@ class Connection:
             self.close()
             raise
 
-        self.current_article = identity
+        self._current_article = identity
         return response, identity
 
     def _apply_article_rejection(
@@ -659,10 +674,10 @@ class Connection:
         # Held errata 2004 and 2037 document deployed 423 handling when an
         # implicit current number no longer refers to an article.
         if response.code == 412:
-            self.selected_group = None
-            self.current_article = None
+            self._selected_group = None
+            self._current_article = None
         elif response.code == 420 or (response.code == 423 and target is None):
-            self.current_article = None
+            self._current_article = None
 
     def _finish_article_content(self, content: ArticleContent) -> None:
         if self._article_content is content:
@@ -842,10 +857,11 @@ def _is_keyword(value: bytes) -> bool:
     )
 
 
-def _parse_capability_list(body: bytes) -> dict[bytes, tuple[bytes, ...]]:
+def _parse_capability_list(body: bytes) -> dict[str, tuple[str, ...]]:
     # RFC 3977 sections 3.3.1, 5.2.2, 9.4.3, 9.5, and 9.8 define this
-    # grammar. Names are keywords; argument tokens remain opaque bytes.
-    capabilities: dict[bytes, tuple[bytes, ...]] = {}
+    # grammar. Both names and arguments are valid UTF-8 tokens; names are
+    # normalized because capability matching is case-insensitive.
+    capabilities: dict[str, tuple[str, ...]] = {}
     lines = () if not body else body[:-2].split(b"\r\n")
 
     for line in lines:
@@ -870,16 +886,19 @@ def _parse_capability_list(body: bytes) -> dict[bytes, tuple[bytes, ...]]:
             raise ProtocolError("capability argument has invalid syntax")
 
         normalized_label = label.upper()
+        normalized_name = normalized_label.decode("ascii")
         if not capabilities and normalized_label != b"VERSION":
             raise ProtocolError("VERSION must be the first capability")
-        if normalized_label in capabilities:
+        if normalized_name in capabilities:
             raise ProtocolError("capability list contains a duplicate label")
         if normalized_label == b"VERSION" and not _are_version_arguments(arguments):
             raise ProtocolError("VERSION capability has invalid arguments")
 
-        capabilities[normalized_label] = arguments
+        capabilities[normalized_name] = tuple(
+            argument.decode("utf-8") for argument in arguments
+        )
 
-    if b"VERSION" not in capabilities:
+    if "VERSION" not in capabilities:
         raise ProtocolError("capability list does not contain VERSION")
     return capabilities
 
@@ -913,7 +932,14 @@ def _parse_active_group_list(body: bytes) -> tuple[ActiveGroup, ...]:
         ):
             raise ProtocolError("active-list status has invalid syntax")
 
-        groups.append(ActiveGroup(name=name, high=high, low=low, status=status))
+        groups.append(
+            ActiveGroup(
+                name=name.decode("utf-8"),
+                high=high,
+                low=low,
+                status=status.decode("utf-8"),
+            )
+        )
 
     return tuple(groups)
 
@@ -939,7 +965,7 @@ def _parse_group_selection(remainder: bytes) -> GroupSelection:
         raise ProtocolError("GROUP estimated count exceeds its water-mark range")
 
     return GroupSelection(
-        name=name,
+        name=name.decode("utf-8"),
         estimated_count=estimated_count,
         low=low,
         high=high,
@@ -970,7 +996,7 @@ def _parse_overview_format(body: bytes) -> OverviewFormat:
 
     if any(not _is_overview_additional_field(field) for field in fields[7:]):
         raise ProtocolError("overview format has an invalid additional field")
-    return OverviewFormat(fields)
+    return OverviewFormat(tuple(field.decode("ascii") for field in fields))
 
 
 def _parse_overview_record(
@@ -1011,7 +1037,7 @@ def _parse_overview_record(
     )
 
 
-def _format_article_target(target: int | str | None) -> tuple[str | None, bytes | None]:
+def _format_article_target(target: int | str | None) -> tuple[str | None, str | None]:
     if target is None:
         return None, None
     if isinstance(target, int) and not isinstance(target, bool):
@@ -1025,7 +1051,7 @@ def _format_article_target(target: int | str | None) -> tuple[str | None, bytes 
         raise ValueError("Message-ID must be ASCII") from None
     if not _is_message_id(message_id):
         raise ValueError("Message-ID has invalid syntax")
-    return target, message_id
+    return target, target
 
 
 def _parse_article_identity(remainder: bytes, *, allow_zero: bool) -> ArticleIdentity:
@@ -1044,7 +1070,10 @@ def _parse_article_identity(remainder: bytes, *, allow_zero: bool) -> ArticleIde
     message_id = fields[1]
     if not _is_message_id(message_id):
         raise ProtocolError("article response message-id has invalid syntax")
-    return ArticleIdentity(article_number=article_number, message_id=message_id)
+    return ArticleIdentity(
+        article_number=article_number,
+        message_id=message_id.decode("ascii"),
+    )
 
 
 def _parse_overview_article_number(value: bytes) -> int:
@@ -1070,13 +1099,14 @@ def _is_overview_additional_field(value: bytes) -> bool:
     return value.lower().endswith(b":full") and _is_header_name(value[:-5])
 
 
-def _is_overview_additional_value(descriptor: bytes, value: bytes) -> bool:
+def _is_overview_additional_value(descriptor: str, value: bytes) -> bool:
     if not value:
         return True
-    if descriptor.startswith(b":"):
-        prefix = descriptor + b" "
+    descriptor_octets = descriptor.encode("ascii")
+    if descriptor.startswith(":"):
+        prefix = descriptor_octets + b" "
     else:
-        prefix = descriptor[:-5] + b": "
+        prefix = descriptor_octets[:-5] + b": "
     return value[: len(prefix)].lower() == prefix.lower()
 
 

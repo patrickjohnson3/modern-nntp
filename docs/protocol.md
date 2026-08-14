@@ -6,7 +6,7 @@ design source for this project.
 
 ## Standards
 
-The initial normative sources are:
+The normative sources are:
 
 - [RFC 3977](https://www.rfc-editor.org/rfc/rfc3977.html), the base Network
   News Transfer Protocol;
@@ -84,7 +84,8 @@ first seven entries are the five mandatory headers followed by `:bytes` and
 `Lines:` in this format response. [Verified RFC 3977 erratum
 1932](https://www.rfc-editor.org/errata/eid1932) clarifies that all seven
 corresponding fields are mandatory in each `OVER` record. Additional
-advertised fields retain their order and exact byte spelling.
+advertised field descriptors retain their order and exact ASCII spelling,
+while their record values remain bytes.
 
 Numeric and range forms of `OVER` require a selected group. A range with no
 existing articles is represented by status 423, not by an empty successful
@@ -146,7 +147,7 @@ command argument and line limits before either command is written.
 
 Cleartext USER/PASS is protected by TLS by default. Plaintext use requires the
 explicit keyword-only `allow_insecure=True` override; capability advertisement
-alone does not weaken that policy. The generic command method reserves the
+alone does not weaken that policy. The internal command path reserves the
 `AUTHINFO` keyword so it cannot bypass this check or the credential-redaction
 rules. After success, the connection rejects another authentication attempt
 and, as required by RFC 4642, does not permit a later STARTTLS upgrade.
@@ -220,8 +221,9 @@ proto-article and injection concerns rather than NNTP framing transformations.
 
 Outbound framing preserves every supplied article octet, doubles one leading
 period on each dot-leading logical line, and appends the exact `.` CRLF
-terminator. The generic command method reserves `POST`, preventing callers from
-entering its continuation state without completing the article exchange.
+terminator. The internal command path reserves `POST`, preventing the posting
+operation from entering its continuation state without completing the article
+exchange.
 
 ## Article navigation
 
@@ -255,9 +257,9 @@ decoding must be explicit and must not change line endings, silently replace
 invalid data, or confuse NNTP framing with article content. Posting must
 validate protocol line limits before any bytes are written.
 
-## Initial scope boundaries
+## Scope boundaries
 
 The client is for reader and posting workflows. Server implementation,
 server-to-server transit, streaming feeds, local spool management, and an
-article object model are outside the initial scope. Extensions will be added
+article object model are outside the scope. Extensions will be added
 only for a demonstrated client use case and a supporting specification.
