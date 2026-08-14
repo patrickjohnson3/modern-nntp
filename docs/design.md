@@ -57,8 +57,24 @@ stale state. Overview records are accumulated eagerly into an immutable tuple,
 but each logical multiline line is parsed as it arrives so the complete raw
 block is not also retained. Memory use remains proportional to the requested
 records plus the longest wire line; callers should use bounded ranges when
-response size matters. A public streaming API is deferred until a use case
-justifies its connection-lifetime and partial-consumption semantics.
+response size matters. Overview itself does not expose a stream because its
+bounded-range use and immutable record result do not require one.
+
+Article retrieval is that first streaming use case. `ARTICLE`, `HEAD`, and
+`BODY` return a synchronous, one-shot iterator of dot-unstuffed lines with
+their CRLF endings preserved. The connection cannot issue another command
+until the iterator reaches the multiline terminator. Exhausting it restores
+normal command use; calling `close()` or leaving its context manager before
+exhaustion closes the connection because unread data cannot be distinguished
+safely from a later response. This keeps memory use proportional to the
+longest received line rather than the complete article. `STAT` shares article
+identity and targeting rules but has no content stream.
+
+The connection records a current `ArticleIdentity` only after a successful
+numeric or implicit-current article command returns both its number and
+Message-ID. Selecting a group clears that confirmed identity because `GROUP`
+does not return a Message-ID; `None` therefore means unknown or invalid rather
+than asserting that the server has no current article.
 
 Public operations should correspond to NNTP concepts rather than expose raw
 socket manipulation. At the same time, callers need access to the server's

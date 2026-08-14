@@ -1,5 +1,7 @@
 """Blocking NNTP connection handling."""
 
+from __future__ import annotations
+
 import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -72,13 +74,84 @@ class OverviewRecord:
     additional: tuple[tuple[bytes, bytes], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ArticleIdentity:
+    """Identity returned for a successfully located article."""
+
+    article_number: int
+    message_id: bytes
+
+
+class ArticleContent(Iterator[bytes]):
+    """One-shot iterator over an article's dot-unstuffed CRLF-terminated lines."""
+
+    def __init__(self, connection: Connection, sock: socket.socket) -> None:
+        self._connection: Connection | None = connection
+        self._lines = _iter_multiline_lines(sock)
+        self._complete = False
+        self._closed = False
+
+    def __iter__(self) -> ArticleContent:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._closed:
+            if self._complete:
+                raise StopIteration
+            raise ConnectionError("article content stream is closed")
+
+        connection = self._connection
+        if connection is None:  # pragma: no cover - maintained with _closed.
+            raise ConnectionError("article content stream is closed")
+
+        try:
+            line = next(self._lines)
+        except StopIteration:
+            self._complete = True
+            self._closed = True
+            self._connection = None
+            connection._finish_article_content(self)
+            raise
+        except BaseException:
+            connection.close()
+            raise
+        return line + b"\r\n"
+
+    def close(self) -> None:
+        """Finish ownership; abandoning unread framing closes the connection."""
+        if self._closed:
+            return
+        connection = self._connection
+        self._connection = None
+        self._closed = True
+        if connection is not None:
+            connection.close()
+
+    def __enter__(self) -> ArticleContent:  # noqa: PYI034 -- Python 3.10 lacks Self.
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _connection_closed(self) -> None:
+        self._connection = None
+        self._closed = True
+
+
 class Connection:
     """An established NNTP connection."""
 
     def __init__(self, sock: socket.socket, greeting: StatusResponse) -> None:
         self._socket: socket.socket | None = sock
+        self._article_content: ArticleContent | None = None
         self.greeting = greeting
         self.selected_group: GroupSelection | None = None
+        self.current_article: ArticleIdentity | None = None
 
     @property
     def posting_allowed(self) -> bool:
@@ -91,6 +164,8 @@ class Connection:
         sock = self._socket
         if sock is None:
             raise ConnectionError("connection is closed")
+        if self._article_content is not None:
+            raise RuntimeError("article content has not been fully consumed")
 
         try:
             sock.sendall(command_line)
@@ -148,7 +223,34 @@ class Connection:
             raise
 
         self.selected_group = selection
+        # GROUP resets the server's current article, but its 211 response does
+        # not identify that article reliably for every legal empty-group form.
+        self.current_article = None
         return response, selection
+
+    def article(
+        self, target: int | str | None = None
+    ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
+        """Retrieve an entire article as a synchronous line stream."""
+        return self._article_content_command("ARTICLE", 220, target)
+
+    def head(
+        self, target: int | str | None = None
+    ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
+        """Retrieve an article's header block as a synchronous line stream."""
+        return self._article_content_command("HEAD", 221, target)
+
+    def body(
+        self, target: int | str | None = None
+    ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
+        """Retrieve an article's body as a synchronous line stream."""
+        return self._article_content_command("BODY", 222, target)
+
+    def stat(
+        self, target: int | str | None = None
+    ) -> tuple[StatusResponse, ArticleIdentity | None]:
+        """Locate an article without retrieving multiline content."""
+        return self._article_status_command("STAT", 223, target)
 
     def list_overview_format(
         self,
@@ -181,6 +283,7 @@ class Connection:
             # has a valid selected group, even if local state said otherwise.
             if response.code == 412:
                 self.selected_group = None
+                self.current_article = None
             return response, ()
 
         sock = self._socket
@@ -233,6 +336,8 @@ class Connection:
         sock = self._socket
         if sock is None:
             raise ConnectionError("connection is closed")
+        if self._article_content is not None:
+            raise RuntimeError("article content has not been fully consumed")
 
         try:
             return _receive_multiline_body(sock)
@@ -245,10 +350,102 @@ class Connection:
         sock = self._socket
         self._socket = None
         self.selected_group = None
+        self.current_article = None
+        article_content = self._article_content
+        self._article_content = None
+        if article_content is not None:
+            article_content._connection_closed()
         if sock is not None:
             sock.close()
 
-    def __enter__(self) -> "Connection":  # noqa: PYI034 -- Python 3.10 lacks Self.
+    def _article_content_command(
+        self, keyword: str, success_code: int, target: int | str | None
+    ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
+        response, identity = self._article_status_command(
+            keyword, success_code, target
+        )
+        if identity is None:
+            return response, None, None
+
+        sock = self._socket
+        if sock is None:  # pragma: no cover - success cannot close the socket.
+            raise ConnectionError("connection is closed")
+        content = ArticleContent(self, sock)
+        self._article_content = content
+        return response, identity, content
+
+    def _article_status_command(
+        self, keyword: str, success_code: int, target: int | str | None
+    ) -> tuple[StatusResponse, ArticleIdentity | None]:
+        if self._socket is None:
+            raise ConnectionError("connection is closed")
+
+        argument, requested_message_id = _format_article_target(target)
+        if requested_message_id is None and self.selected_group is None:
+            raise ValueError("no newsgroup is selected")
+
+        response = self.command(keyword, *(() if argument is None else (argument,)))
+        if response.code != success_code:
+            if response.classification.value not in (4, 5):
+                self.close()
+                raise ProtocolError(
+                    f"unexpected {keyword} response status {response.code}"
+                )
+            self._apply_article_rejection(response, target)
+            return response, None
+
+        try:
+            identity = _parse_article_identity(
+                response.remainder, allow_zero=requested_message_id is not None
+            )
+            if isinstance(target, int) and identity.article_number != target:
+                raise ProtocolError(
+                    f"{keyword} response article number does not match the request"
+                )
+            if (
+                requested_message_id is not None
+                and identity.message_id != requested_message_id
+            ):
+                raise ProtocolError(
+                    f"{keyword} response message-id does not match the request"
+                )
+            if (
+                requested_message_id is not None
+                and self.selected_group is None
+                and identity.article_number != 0
+            ):
+                raise ProtocolError(
+                    f"{keyword} response returned an article number without a group"
+                )
+        except ProtocolError:
+            # A successful numeric form may already have changed the server's
+            # current article, and a multiline success leaves unread framing.
+            self.close()
+            raise
+
+        # RFC 3977 section 6.2.1: numeric forms change the current article;
+        # Message-ID forms never do, even when the server returns a number.
+        if requested_message_id is None:
+            self.current_article = identity
+        return response, identity
+
+    def _apply_article_rejection(
+        self, response: StatusResponse, target: int | str | None
+    ) -> None:
+        # RFC 3977 sections 6.2.1 through 6.2.4 define 412 and 420 state.
+        # Held errata 2004 and 2037 document deployed 423 handling when an
+        # implicit current number no longer refers to an article.
+        if response.code == 412:
+            self.selected_group = None
+            self.current_article = None
+        elif response.code == 420 or (response.code == 423 and target is None):
+            self.current_article = None
+
+    def _finish_article_content(self, content: ArticleContent) -> None:
+        if self._article_content is content:
+            self._article_content = None
+
+    def __enter__(self) -> Connection:  # noqa: PYI034 -- Python 3.10 lacks Self.
         return self
 
     def __exit__(
@@ -506,6 +703,42 @@ def _parse_overview_record(
     )
 
 
+def _format_article_target(target: int | str | None) -> tuple[str | None, bytes | None]:
+    if target is None:
+        return None, None
+    if isinstance(target, int) and not isinstance(target, bool):
+        return str(_validate_requested_article_number(target)), None
+    if not isinstance(target, str):
+        raise TypeError("article target must be an article number or Message-ID")
+
+    try:
+        message_id = target.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("Message-ID must be ASCII") from None
+    if not _is_message_id(message_id):
+        raise ValueError("Message-ID has invalid syntax")
+    return target, message_id
+
+
+def _parse_article_identity(remainder: bytes, *, allow_zero: bool) -> ArticleIdentity:
+    # RFC 3977 sections 6.2 and 9.4.2 require an article number and
+    # Message-ID before any optional trailing commentary.
+    fields = remainder.split(b" ", 2)
+    if len(fields) < 2:
+        raise ProtocolError("article response must contain number and message-id")
+
+    article_number = _parse_article_number(fields[0])
+    if (
+        article_number > _MAX_ARTICLE_NUMBER
+        or (article_number == 0 and (not allow_zero or fields[0] != b"0"))
+    ):
+        raise ProtocolError("article response number is out of range")
+    message_id = fields[1]
+    if not _is_message_id(message_id):
+        raise ProtocolError("article response message-id has invalid syntax")
+    return ArticleIdentity(article_number=article_number, message_id=message_id)
+
+
 def _parse_overview_article_number(value: bytes) -> int:
     number = _parse_article_number(value)
     if not 1 <= number <= _MAX_ARTICLE_NUMBER:
@@ -611,6 +844,20 @@ def _is_newsgroup_name(value: bytes) -> bool:
     except UnicodeDecodeError:
         return False
     return True
+
+
+def _is_message_id(value: bytes) -> bool:
+    # RFC 3977 section 9.8 defines the protocol argument syntax. RFC 5536's
+    # stricter article-header grammar is not imposed on NNTP response tokens.
+    return (
+        3 <= len(value) <= 250
+        and value.startswith(b"<")
+        and value.endswith(b">")
+        and all(
+            0x21 <= octet <= 0x3D or 0x3F <= octet <= 0x7E
+            for octet in value[1:-1]
+        )
+    )
 
 
 def _is_token(token: bytes) -> bool:

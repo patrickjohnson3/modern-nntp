@@ -101,6 +101,37 @@ Transport framing and article syntax are separate concerns. RFC 3977 defines
 how articles cross the NNTP connection; RFC 5536 defines article syntax and
 headers, with RFC 5537 supplying the wider Netnews semantics.
 
+`ARTICLE`, `HEAD`, `BODY`, and `STAT` accept the current article, an article
+number, or a Message-ID as specified by RFC 3977 Sections 6.2.1 through 6.2.4.
+The current and numeric forms require a selected group. A successful numeric
+form changes the current article; a Message-ID form never does, even when the
+server returns a nonzero article number. Successful responses preserve the
+returned article number and Message-ID, including the permitted zero article
+number for Message-ID lookup. The NNTP protocol Message-ID grammar in RFC 3977
+Section 9.8 governs command arguments and response identities; RFC 5536's
+stricter Message-ID header grammar is not used to reject an otherwise valid
+protocol response.
+
+Status 412 confirms that the selected group is invalid, while 420 confirms an
+invalid current article number. Held RFC 3977 [erratum
+2004](https://www.rfc-editor.org/errata/eid2004) and [erratum
+2037](https://www.rfc-editor.org/errata/eid2037) record the ambiguity between
+420 and 423 when an implicit current number no longer refers to an article.
+The client preserves either response and discards any locally confirmed
+current-article identity; an explicit numeric 423 leaves the prior current
+article unchanged.
+
+`HEAD` excludes the empty line separating headers and body, `BODY` excludes
+that separator and may be empty, and `ARTICLE` includes the headers, separator,
+and body. Their multiline content is exposed as received CRLF-terminated lines
+after NNTP dot-unstuffing. Content must be consumed completely before another
+command is sent. Closing content before exhaustion invalidates the connection
+rather than attempting to resynchronize it. `STAT` returns only the
+status-line identity. Valid 4xx and 5xx command responses do not consume a
+multiline block.
+No article, header, MIME, or charset validation occurs at this boundary;
+non-conformant stored articles remain opaque bytes for higher layers to handle.
+
 The lowest protocol layer should preserve received octets. Higher-level
 decoding must be explicit and must not change line endings, silently replace
 invalid data, or confuse NNTP framing with article content. Posting must
