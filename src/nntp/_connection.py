@@ -40,7 +40,7 @@ class Connection:
         return self.greeting.code == 200
 
     def command(self, keyword: str, *arguments: str) -> StatusResponse:
-        """Send a command whose response is known to consist of one line."""
+        """Send one command and receive its initial response line."""
         command_line = _encode_command(keyword, arguments)
         sock = self._socket
         if sock is None:
@@ -57,6 +57,18 @@ class Connection:
         if response.code == 400:
             self.close()
         return response
+
+    def read_multiline(self) -> bytes:
+        """Read and dot-unstuff one complete multiline response body."""
+        sock = self._socket
+        if sock is None:
+            raise ConnectionError("connection is closed")
+
+        try:
+            return _receive_multiline_body(sock)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         """Close the connection; repeated calls have no effect."""
@@ -153,17 +165,36 @@ def _is_ascii_letter(octet: int) -> bool:
 
 
 def _receive_status_response(sock: socket.socket) -> StatusResponse:
-    line = _read_response_line(sock)
+    # RFC 3977 section 3.1 includes CRLF in this 512-octet limit.
+    line = _read_line(sock, _MAX_STATUS_LINE_OCTETS)
     try:
         return parse_status_line(line)
     except ValueError as exc:
         raise ProtocolError("invalid response line") from exc
 
 
-def _read_response_line(sock: socket.socket) -> bytes:
-    # RFC 3977 section 3.1 includes the terminating CRLF in this limit.
+def _receive_multiline_body(sock: socket.socket) -> bytes:
+    # RFC 3977 section 3.1.1 defines dot-stuffing and the exact terminator,
+    # and explicitly places no generic length limit on multiline data lines.
+    body = bytearray()
+    while True:
+        line = _read_line(sock)
+        if not line.endswith(b"\r\n"):
+            raise ProtocolError("multiline data line must end with CRLF")
+
+        content = line[:-2]
+        if b"\x00" in content or b"\r" in content or b"\n" in content:
+            raise ProtocolError("multiline data line contains a forbidden octet")
+        if line == b".\r\n":
+            return bytes(body)
+        if line.startswith(b"."):
+            line = line[1:]
+        body.extend(line)
+
+
+def _read_line(sock: socket.socket, max_octets: int | None = None) -> bytes:
     line = bytearray()
-    while len(line) < _MAX_STATUS_LINE_OCTETS:
+    while max_octets is None or len(line) < max_octets:
         octet = sock.recv(1)
         if not octet:
             raise ConnectionError("connection closed before complete response line")
@@ -171,4 +202,4 @@ def _read_response_line(sock: socket.socket) -> bytes:
         if octet == b"\n":
             return bytes(line)
 
-    raise ProtocolError("response line is not terminated within 512 octets")
+    raise ProtocolError(f"response line is not terminated within {max_octets} octets")

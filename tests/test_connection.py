@@ -38,6 +38,16 @@ def assert_received(sock: socket.socket, expected: bytes) -> None:
     assert bytes(received) == expected
 
 
+def begin_multiline(
+    socket_pair: tuple[socket.socket, socket.socket], wire_body: bytes
+) -> Connection:
+    _client, server = socket_pair
+    server.sendall(b"200 server ready\r\n190 data follows\r\n" + wire_body)
+    connection = connect("news.example")
+    assert connection.command("XBLOCK") == StatusResponse(190, b"data follows")
+    return connection
+
+
 @pytest.mark.parametrize(
     ("line", "code", "posting_allowed"),
     [
@@ -417,3 +427,173 @@ def test_command_send_failure_invalidates_session(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.command("DATE")
+
+
+def test_read_multiline_returns_dot_unstuffed_body_and_preserves_framing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"190 data follows\r\n"
+        b"first line\r\n"
+        b"second line\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    initial = connection.command("XBLOCK")
+    body = connection.read_multiline()
+    following = connection.command("DATE")
+
+    assert initial == StatusResponse(190, b"data follows")
+    assert body == b"first line\r\nsecond line\r\n"
+    assert following == StatusResponse(111, b"20260814120000")
+    assert client.fileno() != -1
+    assert_received(server, b"XBLOCK\r\nDATE\r\n")
+    connection.close()
+
+
+def test_read_multiline_accepts_immediate_terminator(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    connection = begin_multiline(socket_pair, b".\r\n")
+
+    assert connection.read_multiline() == b""
+    connection.close()
+
+
+def test_read_multiline_preserves_empty_data_line(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    connection = begin_multiline(socket_pair, b"\r\n.\r\n")
+
+    assert connection.read_multiline() == b"\r\n"
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("wire_body", "expected"),
+    [
+        (b"..leading\r\n.\r\n", b".leading\r\n"),
+        (b"....leading\r\n.\r\n", b"...leading\r\n"),
+    ],
+)
+def test_read_multiline_removes_exactly_one_leading_period(
+    socket_pair: tuple[socket.socket, socket.socket],
+    wire_body: bytes,
+    expected: bytes,
+) -> None:
+    connection = begin_multiline(socket_pair, wire_body)
+
+    assert connection.read_multiline() == expected
+    connection.close()
+
+
+def test_read_multiline_recognizes_only_exact_terminator_line(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    connection = begin_multiline(socket_pair, b".not the terminator\r\n.\r\n")
+
+    assert connection.read_multiline() == b"not the terminator\r\n"
+    connection.close()
+
+
+def test_read_multiline_handles_partial_socket_reads(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    connection = begin_multiline(
+        socket_pair,
+        b"a line assembled from many one-octet reads\r\n.\r\n",
+    )
+
+    assert (
+        connection.read_multiline()
+        == b"a line assembled from many one-octet reads\r\n"
+    )
+    connection.close()
+
+
+def test_read_multiline_data_line_is_not_limited_to_512_octets(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    payload = b"x" * 4096
+    connection = begin_multiline(socket_pair, payload + b"\r\n.\r\n")
+
+    assert connection.read_multiline() == payload + b"\r\n"
+    connection.close()
+
+
+def test_read_multiline_preserves_arbitrary_legal_payload_octets(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    payload = bytes(octet for octet in range(1, 256) if octet not in (0x0A, 0x0D))
+    connection = begin_multiline(socket_pair, payload + b"\r\n.\r\n")
+
+    body = connection.read_multiline()
+
+    assert body == payload + b"\r\n"
+    with pytest.raises(UnicodeDecodeError):
+        body.decode("utf-8")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("wire_body", "message"),
+    [
+        (b"bare LF\n", "must end with CRLF"),
+        (b"embedded\rCR\r\n", "forbidden octet"),
+        (b"embedded\x00NUL\r\n", "forbidden octet"),
+    ],
+)
+def test_read_multiline_malformed_line_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+    wire_body: bytes,
+    message: str,
+) -> None:
+    client, _server = socket_pair
+    connection = begin_multiline(socket_pair, wire_body)
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.read_multiline()
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.read_multiline()
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.command("DATE")
+
+
+def test_read_multiline_eof_before_terminator_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n190 data follows\r\nunterminated body\r\n"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+    assert connection.command("XBLOCK").code == 190
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.read_multiline()
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.read_multiline()
+    assert_received(server, b"XBLOCK\r\n")
+
+
+def test_read_multiline_transport_failure_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, _server = socket_pair
+    connection = begin_multiline(socket_pair, b"")
+    client.close()
+
+    with pytest.raises(OSError):
+        connection.read_multiline()
+
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.read_multiline()
