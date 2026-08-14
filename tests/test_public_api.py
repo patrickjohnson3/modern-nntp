@@ -96,6 +96,7 @@ def test_public_reader_workflow_uses_only_package_root_api(
         b"\r\n"
         b"body\r\n"
         b".\r\n"
+        b"205 closing connection\r\n"
     )
 
     expected_wire = (
@@ -105,6 +106,7 @@ def test_public_reader_workflow_uses_only_package_root_api(
         b"LIST OVERVIEW.FMT\r\n"
         b"OVER 10\r\n"
         b"ARTICLE 10\r\n"
+        b"QUIT\r\n"
     )
 
     try:
@@ -145,6 +147,10 @@ def test_public_reader_workflow_uses_only_package_root_api(
                 connection.selected_group = None
             with pytest.raises(AttributeError):
                 connection.closed = False
+
+            response = connection.quit()
+            assert response.code == 205
+            assert connection.closed is True
 
         assert connection.closed is True
         assert client_socket.fileno() == -1

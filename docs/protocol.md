@@ -68,6 +68,16 @@ selection that the server did not confirm. Status codes are interpreted in the
 context of the command, because the presence and format of following data are
 command-specific.
 
+RFC 3977 Section 5.4 defines `QUIT` as the orderly session shutdown command and
+`205` as its successful response. The server then closes its side; the client
+does not wait for a second EOF indication before releasing its transport.
+Section 3.2.1 requires clients to be prepared for generic failure responses,
+which remain inspectable even though a conforming server sends only `205` for
+the argument-free command. Every `quit()` outcome closes the local connection;
+unexpected non-failure responses raise `ProtocolError`. In contrast, `close()`
+and context-manager exit only release the local transport and never send
+protocol bytes.
+
 ## Overview data
 
 RFC 3977 standardizes `OVER` and `LIST OVERVIEW.FMT`; the older `XOVER`

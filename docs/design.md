@@ -38,7 +38,7 @@ The implementation should have one clear path for each of these operations:
 5. upgrade the connection to TLS when requested;
 6. authenticate directly with `AUTHINFO USER` / `AUTHINFO PASS`; and
 7. post one caller-formed article with direct outbound multiline framing; and
-8. close the session cleanly or invalidate it after I/O failure.
+8. request orderly shutdown with `QUIT` or invalidate it after I/O failure.
 
 Protocol state belongs to the session. Selected group/article state and cached
 capabilities change only after a successful server response. Once framing is
@@ -127,11 +127,13 @@ class hierarchy.
 
 Connection ownership must be explicit. A client that opens a socket closes it,
 supports deterministic cleanup through a context manager, and remains safe to
-close more than once. Its read-only `closed` property derives from the owned
-socket reference, which is cleared by every explicit close and existing fatal
-invalidation path; it does not add a second lifecycle flag or proactively test
-remote-peer liveness. Thread safety is not promised; callers may use separate
-clients in separate threads.
+close more than once. `quit()` is the explicit protocol operation for orderly
+shutdown; `close()` and context-manager cleanup send no NNTP command. Its
+read-only `closed` property derives from the owned socket reference, which is
+cleared by every explicit close and existing fatal invalidation path; it does
+not add a second lifecycle flag or proactively test remote-peer liveness.
+Thread safety is not promised; callers may use separate clients in separate
+threads.
 
 ## Security
 

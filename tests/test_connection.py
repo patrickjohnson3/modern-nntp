@@ -314,6 +314,7 @@ def test_connection_close_is_idempotent(
 
     assert connection.closed is True
     assert client.fileno() == -1
+    assert server.recv(1) == b""
 
 
 def test_connection_context_manager_closes_socket(
@@ -329,6 +330,142 @@ def test_connection_context_manager_closes_socket(
 
     assert connection.closed is True
     assert client.fileno() == -1
+
+
+def test_quit_sends_exact_command_returns_205_and_clears_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"223 7 <article.7@example> article exists\r\n"
+        b"205 closing connection\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(7)
+
+    response = connection.quit()
+
+    assert response == StatusResponse(205, b"closing connection")
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert client.fileno() == -1
+    assert_received(server, b"GROUP example.group\r\nSTAT 7\r\nQUIT\r\n")
+
+
+@pytest.mark.parametrize("status", [403, 502])
+def test_quit_returns_generic_failure_and_still_closes(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        + f"{status} shutdown rejected\r\n".encode()
+    )
+    connection = connect("news.example")
+
+    response = connection.quit()
+
+    assert response == StatusResponse(status, b"shutdown rejected")
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert_received(server, b"QUIT\r\n")
+
+
+@pytest.mark.parametrize("status", [101, 200, 340])
+def test_quit_rejects_unexpected_nonfailure_response_and_closes(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n" + f"{status} unexpected\r\n".encode())
+    connection = connect("news.example")
+
+    with pytest.raises(
+        ProtocolError, match=f"unexpected QUIT response status {status}"
+    ):
+        connection.quit()
+
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert_received(server, b"QUIT\r\n")
+
+
+def test_quit_malformed_response_closes_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n205 malformed framing\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="invalid response line"):
+        connection.quit()
+
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert_received(server, b"QUIT\r\n")
+
+
+def test_quit_premature_eof_closes_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+    server.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.quit()
+
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert_received(server, b"QUIT\r\n")
+
+
+def test_quit_receive_failure_closes_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        OSError("synthetic QUIT receive failure"),
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(OSError, match="synthetic QUIT receive failure"):
+        connection.quit()
+
+    assert connection.closed is True
+    assert scripted.closed is True
+    assert scripted.sent == b"QUIT\r\n"
+
+
+def test_quit_with_unconsumed_article_closes_without_sending_command(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"222 7 <article.7@example> body follows\r\n"
+        b"unread body\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    _response, _identity, content = connection.body(7)
+    assert content is not None
+
+    with pytest.raises(RuntimeError, match="article content has not been fully consumed"):
+        connection.quit()
+
+    assert connection.closed is True
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="article content stream is closed"):
+        next(content)
+    assert_received(server, b"GROUP example.group\r\nBODY 7\r\n")
 
 
 def test_starttls_upgrades_connection_resets_state_and_remains_usable(

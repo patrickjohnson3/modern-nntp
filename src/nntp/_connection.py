@@ -561,8 +561,21 @@ class Connection:
             self.close()
             raise
 
+    def quit(self) -> StatusResponse:
+        """Request an orderly server shutdown and close the connection."""
+        try:
+            # RFC 3977 section 5.4 defines 205 as the successful response.
+            # Generic failures remain inspectable, but no response makes the
+            # connection reusable after the shutdown attempt.
+            response = self._command("QUIT")
+            if response.code != 205:
+                self._require_failure_response(response, "QUIT")
+            return response
+        finally:
+            self.close()
+
     def close(self) -> None:
-        """Close the connection; repeated calls have no effect."""
+        """Close the local transport; repeated calls have no effect."""
         sock = self._socket
         self._socket = None
         self._receive_buffer.clear()

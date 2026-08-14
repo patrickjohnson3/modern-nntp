@@ -61,6 +61,10 @@ with connect("news.example", timeout=10) as client:
             if content is not None:
                 with content:
                     article_bytes = b"".join(content)
+
+    response = client.quit()
+    if response.code != 205:
+        raise RuntimeError(f"QUIT rejected with status {response.code}")
 ```
 
 Valid server rejections are normally returned as status results. Malformed
@@ -86,7 +90,8 @@ command.
 
 ## Supported operations
 
-- greeting validation, deterministic close, and context-manager ownership;
+- greeting validation, orderly `QUIT`, deterministic close, and context-manager
+  ownership;
 - `CAPABILITIES`, `LIST ACTIVE`, `GROUP`, `LIST OVERVIEW.FMT`, and `OVER`;
 - `STAT`, `HEAD`, `BODY`, `ARTICLE`, `NEXT`, and `LAST`;
 - verified `STARTTLS` and `AUTHINFO USER` / `AUTHINFO PASS`; and
@@ -98,6 +103,8 @@ plaintext unless the caller explicitly passes `allow_insecure=True`.
 `authenticate()` accepts exact `bytes` credentials or UTF-8 `str` values; its
 password is optional for servers that authenticate from `AUTHINFO USER` alone.
 Capabilities must be queried again after STARTTLS or successful authentication.
+`quit()` requests an orderly protocol shutdown and always closes the connection.
+`close()` and context-manager exit perform local cleanup only and send no command.
 
 ## Deliberate non-goals
 
