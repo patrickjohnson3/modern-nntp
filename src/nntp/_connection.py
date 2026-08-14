@@ -1,6 +1,7 @@
 """Blocking NNTP connection handling."""
 
 import socket
+from dataclasses import dataclass
 from types import TracebackType
 
 from ._response import (
@@ -25,6 +26,16 @@ class GreetingRejected(Exception):
     def __init__(self, response: StatusResponse) -> None:
         super().__init__(f"server rejected connection with status {response.code}")
         self.response = response
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveGroup:
+    """One entry from an NNTP active newsgroup list."""
+
+    name: bytes
+    high: int
+    low: int
+    status: bytes
 
 
 class Connection:
@@ -68,6 +79,15 @@ class Connection:
 
         body = self.read_multiline()
         return response, _parse_capability_list(body)
+
+    def list_active(self) -> tuple[StatusResponse, tuple[ActiveGroup, ...]]:
+        """Request and parse the server's active newsgroup list."""
+        response = self.command("LIST", "ACTIVE")
+        if response.code != 215:
+            return response, ()
+
+        body = self.read_multiline()
+        return response, _parse_active_group_list(body)
 
     def read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
@@ -201,7 +221,7 @@ def _parse_capability_list(body: bytes) -> dict[bytes, tuple[bytes, ...]]:
         arguments = tokens[1:]
         if not _is_keyword(label):
             raise ProtocolError("capability label has invalid syntax")
-        if any(not _is_capability_token(argument) for argument in arguments):
+        if any(not _is_token(argument) for argument in arguments):
             raise ProtocolError("capability argument has invalid syntax")
 
         normalized_label = label.upper()
@@ -219,7 +239,71 @@ def _parse_capability_list(body: bytes) -> dict[bytes, tuple[bytes, ...]]:
     return capabilities
 
 
-def _is_capability_token(token: bytes) -> bool:
+def _parse_active_group_list(body: bytes) -> tuple[ActiveGroup, ...]:
+    # RFC 3977 sections 6.1.1, 7.6.3, and 9.8 define the four fields,
+    # water-mark constraints, and grammar. RFC 6048 section 3.1 adds x, j,
+    # and =newsgroup-name statuses.
+    groups: list[ActiveGroup] = []
+    lines = () if not body else body[:-2].split(b"\r\n")
+
+    for line in lines:
+        if not line or line[0] == 0x20 or line[-1] == 0x20:
+            raise ProtocolError("active-list line has invalid field separation")
+        if b"\t" in line:
+            raise ProtocolError("active-list fields must be separated by spaces")
+
+        fields = tuple(field for field in line.split(b" ") if field)
+        if len(fields) != 4:
+            raise ProtocolError("active-list line must contain four fields")
+        name, high_octets, low_octets, status = fields
+
+        if not _is_newsgroup_name(name):
+            raise ProtocolError("active-list group name has invalid syntax")
+        high = _parse_article_number(high_octets)
+        low = _parse_article_number(low_octets)
+        if high < low and high + 1 != low:
+            raise ProtocolError("active-list water marks have invalid ordering")
+        if not _is_token(status) or (
+            status.startswith(b"=") and not _is_newsgroup_name(status[1:])
+        ):
+            raise ProtocolError("active-list status has invalid syntax")
+
+        groups.append(ActiveGroup(name=name, high=high, low=low, status=status))
+
+    return tuple(groups)
+
+
+def _parse_article_number(value: bytes) -> int:
+    if not 1 <= len(value) <= 16 or not all(
+        0x30 <= octet <= 0x39 for octet in value
+    ):
+        raise ProtocolError("active-list article number has invalid syntax")
+    return int(value)
+
+
+def _is_newsgroup_name(value: bytes) -> bool:
+    if not value or _UTF8_BOM in value:
+        return False
+    if any(
+        octet < 0x80
+        and not (
+            0x22 <= octet <= 0x29
+            or octet == 0x2B
+            or 0x2D <= octet <= 0x3E
+            or 0x40 <= octet <= 0x5A
+            or 0x5E <= octet <= 0x7E
+        )
+        for octet in value
+    ):
+        return False
+    try:
+        value.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _is_token(token: bytes) -> bool:
     if (
         not token
         or _UTF8_BOM in token

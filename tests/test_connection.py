@@ -4,7 +4,13 @@ from collections.abc import Iterator
 import pytest
 
 import nntp._connection as connection_module
-from nntp._connection import Connection, GreetingRejected, ProtocolError, connect
+from nntp._connection import (
+    ActiveGroup,
+    Connection,
+    GreetingRejected,
+    ProtocolError,
+    connect,
+)
 from nntp._response import StatusResponse
 
 
@@ -864,3 +870,273 @@ def test_capabilities_fetches_current_list_on_every_call(
     assert b"READER" not in second
     assert_received(server, b"CAPABILITIES\r\nCAPABILITIES\r\n")
     connection.close()
+
+
+def test_list_active_sends_command_and_parses_multiple_groups(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"comp.lang.python   123  100    y\r\n"
+        b"example.moderated 9 10 m\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    response, groups = connection.list_active()
+
+    assert response == StatusResponse(215, b"list of newsgroups follows")
+    assert groups == (
+        ActiveGroup(b"comp.lang.python", 123, 100, b"y"),
+        ActiveGroup(b"example.moderated", 9, 10, b"m"),
+    )
+    assert_received(server, b"LIST ACTIVE\r\n")
+    connection.close()
+
+
+def test_list_active_preserves_one_utf8_group_name_as_bytes(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    group_name = "fr.comp.langage.python.échanges".encode()
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        + group_name
+        + b" 42 1 n\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, groups = connection.list_active()
+
+    assert groups == (ActiveGroup(group_name, 42, 1, b"n"),)
+    assert isinstance(groups[0].name, bytes)
+    connection.close()
+
+
+def test_list_active_accepts_empty_list(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    response, groups = connection.list_active()
+
+    assert response.code == 215
+    assert groups == ()
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "status", [b"y", b"n", b"m", b"x", b"j", b"=other.group", b"z", b"Y"]
+)
+def test_list_active_accepts_standard_and_private_statuses(
+    socket_pair: tuple[socket.socket, socket.socket], status: bytes
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"example.group 1 1 "
+        + status
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, groups = connection.list_active()
+
+    assert groups == (ActiveGroup(b"example.group", 1, 1, status),)
+    connection.close()
+
+
+def test_list_active_accepts_article_number_boundaries_and_empty_water_marks(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"zero.group 0 0 y\r\n"
+        b"maximum.group 9999999999999999 0000000000000001 n\r\n"
+        b"empty.group 7 8 m\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, groups = connection.list_active()
+
+    assert groups == (
+        ActiveGroup(b"zero.group", 0, 0, b"y"),
+        ActiveGroup(b"maximum.group", 9_999_999_999_999_999, 1, b"n"),
+        ActiveGroup(b"empty.group", 7, 8, b"m"),
+    )
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "group_name",
+    [
+        b"bad!group",
+        b"bad*group",
+        b"bad?group",
+        b"bad[group",
+        b"bad\\group",
+        b"bad]group",
+        b"bad\xffgroup",
+        b"bad\xef\xbb\xbfgroup",
+    ],
+)
+def test_list_active_rejects_malformed_group_name_without_losing_framing(
+    socket_pair: tuple[socket.socket, socket.socket], group_name: bytes
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        + group_name
+        + b" 1 1 y\r\n.\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="group name has invalid syntax"):
+        connection.list_active()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("high", "low", "message"),
+    [
+        (b"one", b"1", "article number has invalid syntax"),
+        (b"-1", b"1", "article number has invalid syntax"),
+        (b"1", b"1.0", "article number has invalid syntax"),
+        (b"12345678901234567", b"1", "article number has invalid syntax"),
+        (b"1", b"3", "water marks have invalid ordering"),
+    ],
+)
+def test_list_active_rejects_malformed_article_numbers(
+    socket_pair: tuple[socket.socket, socket.socket],
+    high: bytes,
+    low: bytes,
+    message: str,
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"example.group "
+        + high
+        + b" "
+        + low
+        + b" y\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.list_active()
+
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        (b"example.group 1 1", "four fields"),
+        (b"example.group 1 1 y extra", "four fields"),
+        (b" example.group 1 1 y", "invalid field separation"),
+        (b"example.group 1 1 y ", "invalid field separation"),
+        (b"example.group\t1\t1\ty", "separated by spaces"),
+        (b"", "invalid field separation"),
+    ],
+)
+def test_list_active_rejects_malformed_field_layout(
+    socket_pair: tuple[socket.socket, socket.socket], line: bytes, message: str
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        + line
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.list_active()
+
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "status", [b"=", b"=bad?group", b"bad\xff", b"bad\xef\xbb\xbfstatus"]
+)
+def test_list_active_rejects_malformed_status(
+    socket_pair: tuple[socket.socket, socket.socket], status: bytes
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"example.group 1 1 "
+        + status
+        + b"\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="status has invalid syntax"):
+        connection.list_active()
+
+    connection.close()
+
+
+def test_list_active_returns_rejection_without_reading_body_or_closing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"503 active list unavailable\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    response, groups = connection.list_active()
+
+    assert response == StatusResponse(503, b"active list unavailable")
+    assert groups == ()
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
+    connection.close()
+
+
+def test_list_active_multiline_failure_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"example.group 1 1 y\r\n"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.list_active()
+
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.list_active()
+    assert_received(server, b"LIST ACTIVE\r\n")
