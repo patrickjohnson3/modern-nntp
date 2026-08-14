@@ -76,6 +76,14 @@ Message-ID. Selecting a group clears that confirmed identity because `GROUP`
 does not return a Message-ID; `None` therefore means unknown or invalid rather
 than asserting that the server has no current article.
 
+`NEXT` and `LAST` reuse `ArticleIdentity` and the single-line command path.
+They may be sent after a successful non-empty `GROUP` even while the local
+identity is unknown, because `GROUP` sets the server's current article without
+returning its Message-ID. A successful navigation response replaces the local
+identity only after its complete `223` arguments have been validated. The
+server chooses the next or previous existing article; the client performs no
+article-number arithmetic.
+
 Public operations should correspond to NNTP concepts rather than expose raw
 socket manipulation. At the same time, callers need access to the server's
 status code and message when these affect policy or recovery. Exceptions should

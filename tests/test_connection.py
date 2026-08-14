@@ -2667,3 +2667,265 @@ def test_article_transport_failure_invalidates_connection_and_state(
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.stat(7)
+
+
+def test_next_moves_to_server_selected_noncontiguous_article_after_group(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 30 example.group\r\n"
+        b"223 17 <article.17@example> article found\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    selected_group = connection.selected_group
+    assert connection.current_article is None
+
+    response, identity = connection.next()
+
+    expected = ArticleIdentity(17, b"<article.17@example>")
+    assert response == StatusResponse(
+        223, b"17 <article.17@example> article found"
+    )
+    assert identity == expected
+    assert connection.current_article == expected
+    assert connection.selected_group == selected_group
+    assert_received(server, b"GROUP example.group\r\nNEXT\r\n")
+    connection.close()
+
+
+def test_last_moves_to_server_selected_noncontiguous_article(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 30 example.group\r\n"
+        b"223 30 <article.30@example> article exists\r\n"
+        b"223 11 <article.11@example> article found\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(30)
+
+    response, identity = connection.last()
+
+    expected = ArticleIdentity(11, b"<article.11@example>")
+    assert response == StatusResponse(223, b"11 <article.11@example> article found")
+    assert identity == expected
+    assert connection.current_article == expected
+    assert_received(server, b"GROUP example.group\r\nSTAT 30\r\nLAST\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("method_name", "response_line", "message"),
+    [
+        ("next", b"223\r\n", "number and message-id"),
+        ("next", b"223 not-a-number <article@example>\r\n", "invalid syntax"),
+        ("last", b"223 2147483648 <article@example>\r\n", "out of range"),
+        ("last", b"223 9 invalid-message-id\r\n", "message-id"),
+        ("next", b"223 0 <article@example>\r\n", "out of range"),
+    ],
+)
+def test_navigation_malformed_success_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    response_line: bytes,
+    message: str,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 9 9 example.group\r\n"
+        + response_line
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match=message):
+        getattr(connection, method_name)()
+
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.next()
+
+
+@pytest.mark.parametrize(
+    ("method_name", "returned_number"),
+    [("next", 9), ("next", 10), ("last", 11), ("last", 10)],
+)
+def test_navigation_rejects_success_that_does_not_move_in_required_direction(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    returned_number: int,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 9 11 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+        + f"223 {returned_number} <moved@example> article found\r\n".encode()
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+
+    with pytest.raises(ProtocolError, match="wrong direction"):
+        getattr(connection, method_name)()
+
+    assert client.fileno() == -1
+    assert connection.current_article is None
+
+
+def test_navigation_unexpected_nonfailure_status_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"220 10 <article.10@example> wrong success code\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="unexpected NEXT response status 220"):
+        connection.next()
+
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+
+
+@pytest.mark.parametrize(
+    ("method_name", "code", "comment"),
+    [
+        ("next", 421, b"no next article"),
+        ("last", 422, b"no previous article"),
+        ("next", 420, b"current article number is invalid"),
+        ("last", 412, b"no newsgroup selected"),
+    ],
+)
+def test_navigation_rejection_preserves_state_and_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    code: int,
+    comment: bytes,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 30 example.group\r\n"
+        b"223 17 <article.17@example> article exists\r\n"
+        + str(code).encode()
+        + b" "
+        + comment
+        + b"\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(17)
+    selected_group = connection.selected_group
+    current_article = connection.current_article
+
+    response, identity = getattr(connection, method_name)()
+
+    assert response == StatusResponse(code, comment)
+    assert identity is None
+    assert connection.selected_group == selected_group
+    assert connection.current_article == current_article
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+@pytest.mark.parametrize("method_name", ["next", "last"])
+def test_navigation_requires_selected_group_without_writing(
+    socket_pair: tuple[socket.socket, socket.socket], method_name: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(ValueError, match="no newsgroup is selected"):
+        getattr(connection, method_name)()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize("method_name", ["next", "last"])
+def test_navigation_rejects_known_empty_group_without_writing(
+    socket_pair: tuple[socket.socket, socket.socket], method_name: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 0 10 9 empty.group\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("empty.group")
+
+    with pytest.raises(ValueError, match="no current article is selected"):
+        getattr(connection, method_name)()
+
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP empty.group\r\nDATE\r\n")
+    connection.close()
+
+
+def test_navigation_framing_failure_invalidates_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 10 10 example.group\r\n"
+        b"223 10 <article.10@example> malformed framing\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="invalid response line"):
+        connection.next()
+
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.last()
+
+
+def test_navigation_transport_failure_invalidates_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 20 example.group\r\n"
+        b"223 10 <article.10@example> article exists\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    server.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.next()
+
+    assert client.fileno() == -1
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.next()
+    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\nNEXT\r\n")

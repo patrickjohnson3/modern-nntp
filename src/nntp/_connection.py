@@ -252,6 +252,14 @@ class Connection:
         """Locate an article without retrieving multiline content."""
         return self._article_status_command("STAT", 223, target)
 
+    def next(self) -> tuple[StatusResponse, ArticleIdentity | None]:
+        """Select the next existing article in the current newsgroup."""
+        return self._navigate_article("NEXT", forward=True)
+
+    def last(self) -> tuple[StatusResponse, ArticleIdentity | None]:
+        """Select the previous existing article in the current newsgroup."""
+        return self._navigate_article("LAST", forward=False)
+
     def list_overview_format(
         self,
     ) -> tuple[StatusResponse, OverviewFormat | None]:
@@ -427,6 +435,47 @@ class Connection:
         # Message-ID forms never do, even when the server returns a number.
         if requested_message_id is None:
             self.current_article = identity
+        return response, identity
+
+    def _navigate_article(
+        self, keyword: str, *, forward: bool
+    ) -> tuple[StatusResponse, ArticleIdentity | None]:
+        if self._socket is None:
+            raise ConnectionError("connection is closed")
+
+        selection = self.selected_group
+        if selection is None:
+            raise ValueError("no newsgroup is selected")
+        previous = self.current_article
+        if previous is None and selection.estimated_count == 0:
+            raise ValueError("no current article is selected")
+
+        response = self.command(keyword)
+        if response.code != 223:
+            if response.classification.value not in (4, 5):
+                self.close()
+                raise ProtocolError(
+                    f"unexpected {keyword} response status {response.code}"
+                )
+            return response, None
+
+        try:
+            identity = _parse_article_identity(response.remainder, allow_zero=False)
+            if previous is not None and (
+                (forward and identity.article_number <= previous.article_number)
+                or (not forward and identity.article_number >= previous.article_number)
+            ):
+                raise ProtocolError(
+                    f"{keyword} response article number moved in the wrong direction"
+                )
+        except ProtocolError:
+            # RFC 3977 sections 6.1.3 and 6.1.4 say a valid 223 changes
+            # the server's current article. A malformed 223 leaves local
+            # state unknowably out of sync, so the stream cannot be reused.
+            self.close()
+            raise
+
+        self.current_article = identity
         return response, identity
 
     def _apply_article_rejection(

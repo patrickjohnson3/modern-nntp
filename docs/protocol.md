@@ -132,6 +132,33 @@ multiline block.
 No article, header, MIME, or charset validation occurs at this boundary;
 non-conformant stored articles remain opaque bytes for higher layers to handle.
 
+## Article navigation
+
+RFC 3977 Sections 6.1.3 and 6.1.4 define `LAST` and `NEXT` as no-argument
+commands that move the server's current article to the highest existing lower
+number or lowest existing higher number, respectively. Article numbers need
+not be contiguous, and the client does not infer either result from the
+selected group's water marks. A successful `223` response uses the same
+article-number and Message-ID representation as `STAT`.
+
+A selected group and a valid server-side current article are required. After a
+successful `GROUP`, the server has selected the first article when the group is
+non-empty even though the client cannot yet construct an `ArticleIdentity`
+because the `211` response contains no Message-ID. Consequently, an unknown
+local identity alone does not prevent navigation. A selection whose zero
+estimate proves it was empty does prevent navigation until another command has
+established an article.
+
+Responses `421` and `422` report that no next or previous existing article is
+available. Held RFC 3977 [erratum
+2003](https://www.rfc-editor.org/errata/eid2003) clarifies that these responses
+are not limited to reaching the reported high or low water mark and records
+the precedence of `412`, `420`, and `421`/`422`. Valid rejection responses do
+not change the selected group or current-article identity; the generic `400`
+response still closes the session. A malformed `223` or a result that does not
+move in the command's required direction makes the local and server state
+unknowably different and invalidates the connection.
+
 The lowest protocol layer should preserve received octets. Higher-level
 decoding must be explicit and must not change line endings, silently replace
 invalid data, or confuse NNTP framing with article content. Posting must
