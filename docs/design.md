@@ -75,6 +75,13 @@ safely from a later response. This keeps memory use proportional to the
 longest received line rather than the complete article. `STAT` shares article
 identity and targeting rules but has no content stream.
 
+Each connection owns a receive buffer and reads the socket in fixed-size
+chunks. A line read consumes through one CRLF and retains later octets for the
+next protocol line. RFC 3977 imposes no generic maximum on multiline data
+lines, so the buffer can grow to the size of the longest unterminated data
+line. This deliberate limitation avoids imposing a non-standard limit;
+closing or invalidating the connection discards all buffered octets.
+
 Posting accepts one complete immutable `bytes` value in canonical NNTP article
 form. This deliberately keeps article composition and semantic validation out
 of the connection while allowing every line and separator to be validated

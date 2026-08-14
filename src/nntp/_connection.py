@@ -16,6 +16,7 @@ from ._response import (
 )
 
 _DEFAULT_PORT = 119
+_RECEIVE_CHUNK_OCTETS = 8192
 _MAX_COMMAND_LINE_OCTETS = 512
 _MAX_COMMAND_ARGUMENTS_OCTETS = 497
 _MAX_ARTICLE_LINE_OCTETS = 998
@@ -89,7 +90,7 @@ class ArticleContent(Iterator[bytes]):
 
     def __init__(self, connection: Connection, sock: socket.socket) -> None:
         self._connection: Connection | None = connection
-        self._lines = _iter_multiline_lines(sock)
+        self._lines = _iter_multiline_lines(sock, connection._receive_buffer)
         self._complete = False
         self._closed = False
 
@@ -152,6 +153,7 @@ class Connection:
         self, sock: socket.socket, greeting: StatusResponse, host: str
     ) -> None:
         self._socket: socket.socket | None = sock
+        self._receive_buffer = bytearray()
         self._article_content: ArticleContent | None = None
         self._host = host
         self._tls_active = False
@@ -218,7 +220,7 @@ class Connection:
             raise ConnectionError("connection is closed")
         try:
             _send_post_article(sock, article)
-            final = _receive_status_response(sock)
+            final = _receive_status_response(sock, self._receive_buffer)
         except BaseException:
             # Once any article octet may have been sent, only the final status
             # can re-establish framing. A failed exchange is not recoverable.
@@ -311,6 +313,13 @@ class Connection:
                 )
             return response
 
+        # RFC 4642 section 2.2.2 starts TLS with the first octet after the
+        # 382 response CRLF. Any buffered octet here is therefore invalid
+        # plaintext, not post-handshake NNTP data that may be carried forward.
+        if self._receive_buffer:
+            self.close()
+            raise ProtocolError("plaintext data follows STARTTLS response")
+
         try:
             # RFC 8143 sections 3.3 and A.5 require SNI and verification
             # against the hostname originally used to open the connection.
@@ -322,6 +331,7 @@ class Connection:
             raise
 
         self._socket = tls_sock
+        self._receive_buffer.clear()
         self._tls_active = True
         self._authenticated = False
         # A successful handshake resets NNTP to immediately after the greeting.
@@ -460,7 +470,7 @@ class Connection:
             # line as it arrives so the raw block is not buffered as well as
             # the returned records. Framing is still consumed after a bad
             # record so a semantic error does not desynchronize the stream.
-            for line in _iter_multiline_lines(sock):
+            for line in _iter_multiline_lines(sock, self._receive_buffer):
                 if parse_error is not None:
                     continue
                 try:
@@ -502,7 +512,7 @@ class Connection:
             raise RuntimeError("article content has not been fully consumed")
 
         try:
-            return _receive_multiline_body(sock)
+            return _receive_multiline_body(sock, self._receive_buffer)
         except BaseException:
             self.close()
             raise
@@ -511,6 +521,7 @@ class Connection:
         """Close the connection; repeated calls have no effect."""
         sock = self._socket
         self._socket = None
+        self._receive_buffer.clear()
         self._tls_active = False
         self._authenticated = False
         self._selected_group = None
@@ -532,7 +543,7 @@ class Connection:
 
         try:
             sock.sendall(command_line)
-            response = _receive_status_response(sock)
+            response = _receive_status_response(sock, self._receive_buffer)
         except BaseException:
             self.close()
             raise
@@ -719,12 +730,15 @@ def connect(
 ) -> Connection:
     """Open a blocking TCP connection and validate its initial greeting."""
     sock = socket.create_connection((host, port), timeout)
+    receive_buffer = bytearray()
     try:
-        greeting = _receive_status_response(sock)
+        greeting = _receive_status_response(sock, receive_buffer)
 
         # RFC 3977 section 5.1 permits only these four greeting codes.
         if greeting.code in (200, 201):
-            return Connection(sock, greeting, host)
+            connection = Connection(sock, greeting, host)
+            connection._receive_buffer = receive_buffer
+            return connection
         if greeting.code in (400, 502):
             raise GreetingRejected(greeting)
         raise ProtocolError(f"unexpected initial greeting status {greeting.code}")
@@ -1240,28 +1254,34 @@ def _are_version_arguments(arguments: tuple[bytes, ...]) -> bool:
     )
 
 
-def _receive_status_response(sock: socket.socket) -> StatusResponse:
+def _receive_status_response(
+    sock: socket.socket, receive_buffer: bytearray
+) -> StatusResponse:
     # RFC 3977 section 3.1 includes CRLF in this 512-octet limit.
-    line = _read_line(sock, _MAX_STATUS_LINE_OCTETS)
+    line = _read_line(sock, receive_buffer, _MAX_STATUS_LINE_OCTETS)
     try:
         return parse_status_line(line)
     except ValueError as exc:
         raise ProtocolError("invalid response line") from exc
 
 
-def _receive_multiline_body(sock: socket.socket) -> bytes:
+def _receive_multiline_body(
+    sock: socket.socket, receive_buffer: bytearray
+) -> bytes:
     # RFC 3977 section 3.1.1 defines dot-stuffing and the exact terminator,
     # and explicitly places no generic length limit on multiline data lines.
     body = bytearray()
-    for content in _iter_multiline_lines(sock):
+    for content in _iter_multiline_lines(sock, receive_buffer):
         body.extend(content)
         body.extend(b"\r\n")
     return bytes(body)
 
 
-def _iter_multiline_lines(sock: socket.socket) -> Iterator[bytes]:
+def _iter_multiline_lines(
+    sock: socket.socket, receive_buffer: bytearray
+) -> Iterator[bytes]:
     while True:
-        line = _read_line(sock)
+        line = _read_line(sock, receive_buffer)
         if not line.endswith(b"\r\n"):
             raise ProtocolError("multiline data line must end with CRLF")
 
@@ -1275,14 +1295,27 @@ def _iter_multiline_lines(sock: socket.socket) -> Iterator[bytes]:
         yield content
 
 
-def _read_line(sock: socket.socket, max_octets: int | None = None) -> bytes:
-    line = bytearray()
-    while max_octets is None or len(line) < max_octets:
-        octet = sock.recv(1)
-        if not octet:
+def _read_line(
+    sock: socket.socket,
+    receive_buffer: bytearray,
+    max_octets: int | None = None,
+) -> bytes:
+    while True:
+        newline = receive_buffer.find(b"\n")
+        if newline >= 0:
+            line_end = newline + 1
+            if max_octets is not None and line_end > max_octets:
+                break
+            line = bytes(receive_buffer[:line_end])
+            del receive_buffer[:line_end]
+            return line
+
+        if max_octets is not None and len(receive_buffer) >= max_octets:
+            break
+
+        chunk = sock.recv(_RECEIVE_CHUNK_OCTETS)
+        if not chunk:
             raise ConnectionError("connection closed before complete response line")
-        line.extend(octet)
-        if octet == b"\n":
-            return bytes(line)
+        receive_buffer.extend(chunk)
 
     raise ProtocolError(f"response line is not terminated within {max_octets} octets")

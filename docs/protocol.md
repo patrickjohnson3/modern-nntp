@@ -104,6 +104,11 @@ to this command. A rejection leaves the plaintext session usable unless status
 400 has closed it. After 382, handshake, certificate, hostname, and socket
 failures are fatal because the stream cannot safely return to plaintext.
 
+Because chunked socket reads can retain later octets, the receive buffer must
+be empty after the 382 response. Retained plaintext at that boundary is a
+protocol error and is never discarded or interpreted as TLS or post-TLS data.
+The empty buffer is reset again after a successful handshake.
+
 The default client context comes from `ssl.create_default_context()`. The
 hostname used to open the connection is supplied for both SNI and certificate
 identity checking, as required by RFC 8143 Sections 3.3 and A.5. TLS versions,

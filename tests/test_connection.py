@@ -26,6 +26,50 @@ TLS_CERTIFICATE = Path(__file__).with_name("fixtures") / "starttls-cert.pem"
 TLS_PRIVATE_KEY = Path(__file__).with_name("fixtures") / "starttls-key.pem"
 
 
+class ScriptedReceiveSocket:
+    """Minimal socket double whose recv chunks are fixed by the test."""
+
+    def __init__(self, *chunks: bytes | BaseException) -> None:
+        self._chunks = list(chunks)
+        self.sent = bytearray()
+        self.recv_sizes: list[int] = []
+        self.closed = False
+
+    def recv(self, size: int) -> bytes:
+        self.recv_sizes.append(size)
+        if not self._chunks:
+            return b""
+        chunk = self._chunks.pop(0)
+        if isinstance(chunk, BaseException):
+            raise chunk
+        if len(chunk) <= size:
+            return chunk
+        self._chunks.insert(0, chunk[size:])
+        return chunk[:size]
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.extend(data)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def use_scripted_socket(
+    monkeypatch: pytest.MonkeyPatch, *chunks: bytes | BaseException
+) -> ScriptedReceiveSocket:
+    scripted = ScriptedReceiveSocket(*chunks)
+
+    def create_connection(
+        address: tuple[str, int], timeout: float | None = None
+    ) -> socket.socket:
+        assert address == ("news.example", 119)
+        assert timeout is None
+        return scripted  # type: ignore[return-value]
+
+    monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
+    return scripted
+
+
 @pytest.fixture
 def socket_pair(
     monkeypatch: pytest.MonkeyPatch,
@@ -306,6 +350,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
     response = connection.starttls(trusted_test_context())
 
     assert response == StatusResponse(382, b"Continue with TLS negotiation")
+    assert connection._receive_buffer == bytearray()
     assert connection.selected_group is None
     assert connection.current_article is None
     with pytest.raises(RuntimeError, match="TLS is already active"):
@@ -482,38 +527,27 @@ def test_starttls_premature_eof_invalidates_connection(
     assert_received(server, b"STARTTLS\r\n")
 
 
-def test_starttls_handshake_failure_prevents_plaintext_continuation(
-    socket_pair: tuple[socket.socket, socket.socket],
+def test_starttls_rejects_buffered_plaintext_after_382(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client, server = socket_pair
-    server.sendall(
+    scripted = use_scripted_socket(
+        monkeypatch,
         b"200 server ready\r\n"
-        b"211 2 10 20 example.group\r\n"
-        b"223 10 <article.10@example> article exists\r\n"
         b"382 Continue with TLS negotiation\r\n"
-        b"this is not a TLS record"
+        b"unexpected plaintext"
     )
     connection = connect("news.example")
-    connection.group("example.group")
-    connection.stat(10)
-    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\n")
 
-    with pytest.raises(ssl.SSLError):
+    with pytest.raises(ProtocolError, match="plaintext data follows STARTTLS"):
         connection.starttls(trusted_test_context())
 
-    assert client.fileno() == -1
+    assert scripted.sent == b"STARTTLS\r\n"
+    assert scripted.closed is True
+    assert connection._receive_buffer == bytearray()
     assert connection.selected_group is None
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"STARTTLS\r\n")
-    remaining = bytearray()
-    try:
-        while chunk := server.recv(4096):
-            remaining.extend(chunk)
-    except ConnectionResetError:
-        pass
-    assert b"DATE\r\n" not in remaining
 
 
 def test_starttls_rejects_invalid_context_without_writing(
@@ -1252,6 +1286,27 @@ def test_command_premature_eof_invalidates_session_after_complete_write(
     assert_received(server, b"XTEST\r\n")
 
 
+def test_receive_buffer_retains_later_protocol_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n"
+        b"111 20260814120000\r\n"
+        b"111 20260814120001\r\n",
+    )
+    connection = connect("news.example")
+
+    first = connection._command("DATE")
+    second = connection._command("DATE")
+
+    assert first == StatusResponse(111, b"20260814120000")
+    assert second == StatusResponse(111, b"20260814120001")
+    assert scripted.recv_sizes == [8192]
+    assert scripted.sent == b"DATE\r\nDATE\r\n"
+    connection.close()
+
+
 def test_command_send_failure_invalidates_session(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
@@ -1341,18 +1396,61 @@ def test_read_multiline_recognizes_only_exact_terminator_line(
 
 
 def test_read_multiline_handles_partial_socket_reads(
-    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    connection = begin_multiline(
-        socket_pair,
-        b"a line assembled from many one-octet reads\r\n.\r\n",
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r",
+        b"\n190 data follows\r\na line split across reads\r",
+        b"\n.\r",
+        b"\n",
     )
+    connection = connect("news.example")
 
-    assert (
-        connection._read_multiline()
-        == b"a line assembled from many one-octet reads\r\n"
-    )
+    assert connection._command("XBLOCK") == StatusResponse(190, b"data follows")
+    assert connection._read_multiline() == b"a line split across reads\r\n"
+    assert scripted.recv_sizes == [8192, 8192, 8192, 8192]
+    assert scripted.sent == b"XBLOCK\r\n"
     connection.close()
+
+
+def test_read_multiline_eof_discards_partial_receive_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n190 data follows\r\npartial data line",
+    )
+    connection = connect("news.example")
+    assert connection._command("XBLOCK").code == 190
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection._read_multiline()
+
+    assert scripted.closed is True
+    assert connection._receive_buffer == bytearray()
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
+
+
+def test_read_multiline_receive_error_discards_partial_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n190 data follows\r\npartial data line",
+        OSError("synthetic receive failure"),
+    )
+    connection = connect("news.example")
+    assert connection._command("XBLOCK").code == 190
+
+    with pytest.raises(OSError, match="synthetic receive failure"):
+        connection._read_multiline()
+
+    assert scripted.closed is True
+    assert connection._receive_buffer == bytearray()
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection._command("DATE")
 
 
 def test_read_multiline_data_line_is_not_limited_to_512_octets(
