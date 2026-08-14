@@ -8,6 +8,7 @@ from nntp._connection import (
     ActiveGroup,
     Connection,
     GreetingRejected,
+    GroupSelection,
     ProtocolError,
     connect,
 )
@@ -1140,3 +1141,329 @@ def test_list_active_multiline_failure_invalidates_connection(
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.list_active()
     assert_received(server, b"LIST ACTIVE\r\n")
+
+
+def test_group_sends_command_and_parses_realistic_selection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 123 234 567 misc.test group selected\r\n"
+    )
+    connection = connect("news.example")
+
+    response, selection = connection.group("misc.test")
+
+    expected = GroupSelection(
+        name=b"misc.test",
+        estimated_count=123,
+        low=234,
+        high=567,
+    )
+    assert response == StatusResponse(
+        211, b"123 234 567 misc.test group selected"
+    )
+    assert selection == expected
+    assert connection.selected_group == expected
+    assert_received(server, b"GROUP misc.test\r\n")
+    connection.close()
+
+
+def test_group_preserves_server_returned_canonical_name_as_bytes(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    requested = "alias.échanges"
+    canonical = "canonical.échanges".encode()
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 10 1 10 "
+        + canonical
+        + b"\r\n"
+    )
+    connection = connect("news.example")
+
+    _response, selection = connection.group(requested)
+
+    assert selection == GroupSelection(canonical, 10, 1, 10)
+    assert selection.name != requested.encode()
+    assert isinstance(selection.name, bytes)
+    assert_received(server, b"GROUP " + requested.encode() + b"\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("estimated_count", "low", "high"),
+    [
+        (0, 4000, 3999),
+        (0, 0, 0),
+        (0, 4000, 4321),
+    ],
+)
+def test_group_accepts_all_empty_group_representations(
+    socket_pair: tuple[socket.socket, socket.socket],
+    estimated_count: int,
+    low: int,
+    high: int,
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        f"200 server ready\r\n211 {estimated_count} {low} {high} empty.group\r\n".encode()
+    )
+    connection = connect("news.example")
+
+    _response, selection = connection.group("empty.group")
+
+    assert selection == GroupSelection(b"empty.group", estimated_count, low, high)
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "response_line",
+    [
+        b"211\r\n",
+        b"211 123 234 567\r\n",
+        b"211 123  234 567 misc.test\r\n",
+        b"211 123\t234 567 misc.test\r\n",
+    ],
+)
+def test_group_malformed_success_response_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket], response_line: bytes
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n" + response_line)
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError):
+        connection.group("misc.test")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.group("misc.test")
+    assert_received(server, b"GROUP misc.test\r\n")
+
+
+@pytest.mark.parametrize(
+    ("estimated", "low", "high"),
+    [
+        (b"many", b"1", b"10"),
+        (b"1", b"-1", b"10"),
+        (b"1", b"1", b"10.0"),
+        (b"12345678901234567", b"1", b"12345678901234567"),
+    ],
+)
+def test_group_rejects_malformed_numeric_fields(
+    socket_pair: tuple[socket.socket, socket.socket],
+    estimated: bytes,
+    low: bytes,
+    high: bytes,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n211 "
+        + estimated
+        + b" "
+        + low
+        + b" "
+        + high
+        + b" misc.test\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="article number has invalid syntax"):
+        connection.group("misc.test")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+@pytest.mark.parametrize(
+    ("estimated", "low", "high", "message"),
+    [
+        (335, 234, 567, "estimated count exceeds"),
+        (1, 4000, 3999, "invalid empty-group values"),
+        (0, 4000, 3998, "invalid empty-group values"),
+    ],
+)
+def test_group_rejects_inconsistent_count_and_water_marks(
+    socket_pair: tuple[socket.socket, socket.socket],
+    estimated: int,
+    low: int,
+    high: int,
+    message: str,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        f"200 server ready\r\n211 {estimated} {low} {high} misc.test\r\n".encode()
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.group("misc.test")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+@pytest.mark.parametrize("returned_name", [b"bad!group", b"bad?group", b"bad]group"])
+def test_group_rejects_malformed_returned_group_name(
+    socket_pair: tuple[socket.socket, socket.socket], returned_name: bytes
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n211 1 1 1 " + returned_name + b"\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="group name has invalid syntax"):
+        connection.group("misc.test")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+@pytest.mark.parametrize(
+    "invalid_name",
+    [
+        "",
+        "two groups",
+        "bad!group",
+        "bad*group",
+        "bad,group",
+        "bad[group",
+        "bad\\group",
+        "bad]group",
+        "bad\N{ZERO WIDTH NO-BREAK SPACE}group",
+        "bad\ud800group",
+    ],
+)
+def test_group_rejects_invalid_requested_name_without_writing_or_changing_state(
+    socket_pair: tuple[socket.socket, socket.socket], invalid_name: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 existing.group\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    _response, existing = connection.group("existing.group")
+
+    with pytest.raises(ValueError, match="newsgroup name"):
+        connection.group(invalid_name)
+
+    assert connection.selected_group == existing
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP existing.group\r\nDATE\r\n")
+    connection.close()
+
+
+def test_group_rejection_preserves_response_connection_and_prior_selection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 existing.group\r\n"
+        b"411 requested.group is unknown\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    _response, existing = connection.group("existing.group")
+
+    response, selection = connection.group("requested.group")
+
+    assert response == StatusResponse(411, b"requested.group is unknown")
+    assert selection is None
+    assert connection.selected_group == existing
+    assert connection.command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"GROUP existing.group\r\nGROUP requested.group\r\nDATE\r\n",
+    )
+    connection.close()
+
+
+def test_group_malformed_211_clears_prior_selection_and_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 existing.group\r\n"
+        b"211 2 1 1 replacement.group\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("existing.group")
+
+    with pytest.raises(ProtocolError, match="estimated count exceeds"):
+        connection.group("replacement.group")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.group("existing.group")
+    assert_received(
+        server,
+        b"GROUP existing.group\r\nGROUP replacement.group\r\n",
+    )
+
+
+def test_group_transport_failure_clears_selection_and_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n211 1 1 1 existing.group\r\n")
+    connection = connect("news.example")
+    connection.group("existing.group")
+    server.shutdown(socket.SHUT_WR)
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.group("replacement.group")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.group("existing.group")
+    assert_received(
+        server,
+        b"GROUP existing.group\r\nGROUP replacement.group\r\n",
+    )
+
+
+def test_group_framing_failure_clears_selection_and_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 1 1 existing.group\r\n"
+        b"211 1 1 1 replacement.group\n"
+    )
+    connection = connect("news.example")
+    connection.group("existing.group")
+
+    with pytest.raises(ProtocolError, match="invalid response line"):
+        connection.group("replacement.group")
+
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.group("existing.group")
+
+
+def test_connection_close_clears_selected_group(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(b"200 server ready\r\n211 1 1 1 misc.test\r\n")
+    connection = connect("news.example")
+    connection.group("misc.test")
+
+    connection.close()
+
+    assert connection.selected_group is None

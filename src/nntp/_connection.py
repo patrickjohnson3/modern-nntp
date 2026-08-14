@@ -38,12 +38,23 @@ class ActiveGroup:
     status: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class GroupSelection:
+    """Summary returned after successfully selecting a newsgroup."""
+
+    name: bytes
+    estimated_count: int
+    low: int
+    high: int
+
+
 class Connection:
     """An established NNTP connection."""
 
     def __init__(self, sock: socket.socket, greeting: StatusResponse) -> None:
         self._socket: socket.socket | None = sock
         self.greeting = greeting
+        self.selected_group: GroupSelection | None = None
 
     @property
     def posting_allowed(self) -> bool:
@@ -89,6 +100,32 @@ class Connection:
         body = self.read_multiline()
         return response, _parse_active_group_list(body)
 
+    def group(self, name: str) -> tuple[StatusResponse, GroupSelection | None]:
+        """Select a newsgroup and return its server-reported summary."""
+        if not isinstance(name, str):
+            raise TypeError("newsgroup name must be str")
+        try:
+            encoded_name = name.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("newsgroup name must be valid UTF-8") from None
+        if not _is_newsgroup_name(encoded_name):
+            raise ValueError("newsgroup name has invalid syntax")
+
+        response = self.command("GROUP", name)
+        if response.code != 211:
+            return response, None
+
+        try:
+            selection = _parse_group_selection(response.remainder)
+        except ProtocolError:
+            # RFC 3977 section 6.1.1 says 211 changes server-side selection.
+            # An invalid 211 would leave local state unknowably out of sync.
+            self.close()
+            raise
+
+        self.selected_group = selection
+        return response, selection
+
     def read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
         sock = self._socket
@@ -105,6 +142,7 @@ class Connection:
         """Close the connection; repeated calls have no effect."""
         sock = self._socket
         self._socket = None
+        self.selected_group = None
         if sock is not None:
             sock.close()
 
@@ -273,11 +311,39 @@ def _parse_active_group_list(body: bytes) -> tuple[ActiveGroup, ...]:
     return tuple(groups)
 
 
+def _parse_group_selection(remainder: bytes) -> GroupSelection:
+    # RFC 3977 sections 6.1.1 and 9.4.2 require four response arguments.
+    # Anything after the fourth separating space is trailing commentary.
+    fields = remainder.split(b" ", 4)
+    if len(fields) < 4:
+        raise ProtocolError("GROUP response must contain four arguments")
+
+    estimated_octets, low_octets, high_octets, name = fields[:4]
+    estimated_count = _parse_article_number(estimated_octets)
+    low = _parse_article_number(low_octets)
+    high = _parse_article_number(high_octets)
+    if not _is_newsgroup_name(name):
+        raise ProtocolError("GROUP response group name has invalid syntax")
+
+    if high < low:
+        if estimated_count != 0 or high + 1 != low:
+            raise ProtocolError("GROUP response has invalid empty-group values")
+    elif estimated_count > high - low + 1:
+        raise ProtocolError("GROUP estimated count exceeds its water-mark range")
+
+    return GroupSelection(
+        name=name,
+        estimated_count=estimated_count,
+        low=low,
+        high=high,
+    )
+
+
 def _parse_article_number(value: bytes) -> int:
     if not 1 <= len(value) <= 16 or not all(
         0x30 <= octet <= 0x39 for octet in value
     ):
-        raise ProtocolError("active-list article number has invalid syntax")
+        raise ProtocolError("article number has invalid syntax")
     return int(value)
 
 
