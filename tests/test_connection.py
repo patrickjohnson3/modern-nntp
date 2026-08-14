@@ -1884,6 +1884,64 @@ def test_list_active_sends_command_and_parses_multiple_groups(
     connection.close()
 
 
+def test_list_active_parses_lines_before_receiving_complete_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"first.group 2 1 y\r\n",
+        b"second.group 4 3 n\r\n.\r\n",
+    )
+    parse_active_group = connection_module._parse_active_group
+    parsed_lines: list[bytes] = []
+
+    def observe_parse(line: bytes) -> ActiveGroup:
+        if not parsed_lines:
+            assert len(scripted.recv_sizes) == 1
+        parsed_lines.append(line)
+        return parse_active_group(line)
+
+    monkeypatch.setattr(connection_module, "_parse_active_group", observe_parse)
+    connection = connect("news.example")
+
+    _response, groups = connection.list_active()
+
+    assert parsed_lines == [b"first.group 2 1 y", b"second.group 4 3 n"]
+    assert groups == (
+        ActiveGroup("first.group", 2, 1, "y"),
+        ActiveGroup("second.group", 4, 3, "n"),
+    )
+    assert scripted.sent == b"LIST ACTIVE\r\n"
+    connection.close()
+
+
+def test_list_active_parses_large_list_in_server_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group_count = 40_000
+    body = b"".join(
+        f"example.group.{number:05d} {number} {number} y\r\n".encode("ascii")
+        for number in range(1, group_count + 1)
+    )
+    use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n215 list of newsgroups follows\r\n" + body + b".\r\n",
+    )
+    connection = connect("news.example")
+
+    response, groups = connection.list_active()
+
+    assert response.code == 215
+    assert isinstance(groups, tuple)
+    assert len(groups) == group_count
+    assert groups[0] == ActiveGroup("example.group.00001", 1, 1, "y")
+    assert groups[19_999] == ActiveGroup("example.group.20000", 20_000, 20_000, "y")
+    assert groups[-1] == ActiveGroup("example.group.40000", 40_000, 40_000, "y")
+    connection.close()
+
+
 def test_list_active_decodes_one_utf8_group_name(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
@@ -1995,6 +2053,31 @@ def test_list_active_rejects_malformed_group_name_without_losing_framing(
     connection = connect("news.example")
 
     with pytest.raises(ProtocolError, match="group name has invalid syntax"):
+        connection.list_active()
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
+    connection.close()
+
+
+def test_list_active_drains_remainder_after_late_semantic_error(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"215 list of newsgroups follows\r\n"
+        b"first.group 2 1 y\r\n"
+        b"second.group 4 3 n\r\n"
+        b"malformed.group not-a-number 5 y\r\n"
+        b"remaining.group 6 6 m\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="article number has invalid syntax"):
         connection.list_active()
 
     assert connection._command("DATE").code == 111

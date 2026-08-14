@@ -365,8 +365,33 @@ class Connection:
         if response.code != 215:
             return response, ()
 
-        body = self._read_multiline()
-        return response, _parse_active_group_list(body)
+        sock = self._socket
+        if sock is None:  # pragma: no cover - a 215 response cannot close it.
+            raise ConnectionError("connection is closed")
+
+        groups: list[ActiveGroup] = []
+        parse_error: ProtocolError | None = None
+        try:
+            # RFC 3977 sections 3.1.1 and 7.6.3 make each active-list entry
+            # one logical multiline line. Drain through the terminator after
+            # a semantic error so the framed connection remains synchronized.
+            for line in _iter_multiline_lines(sock, self._receive_buffer):
+                if parse_error is not None:
+                    continue
+                try:
+                    group = _parse_active_group(line)
+                except ProtocolError as exc:
+                    parse_error = exc
+                    groups.clear()
+                else:
+                    groups.append(group)
+        except BaseException:
+            self.close()
+            raise
+
+        if parse_error is not None:
+            raise parse_error
+        return response, tuple(groups)
 
     def group(self, name: str) -> tuple[StatusResponse, GroupSelection | None]:
         """Select a newsgroup and return its server-reported summary."""
@@ -943,45 +968,37 @@ def _parse_capability_list(body: bytes) -> dict[str, tuple[str, ...]]:
     return capabilities
 
 
-def _parse_active_group_list(body: bytes) -> tuple[ActiveGroup, ...]:
+def _parse_active_group(line: bytes) -> ActiveGroup:
     # RFC 3977 sections 6.1.1, 7.6.3, and 9.8 define the four fields,
     # water-mark constraints, and grammar. RFC 6048 section 3.1 adds x, j,
     # and =newsgroup-name statuses.
-    groups: list[ActiveGroup] = []
-    lines = () if not body else body[:-2].split(b"\r\n")
+    if not line or line[0] == 0x20 or line[-1] == 0x20:
+        raise ProtocolError("active-list line has invalid field separation")
+    if b"\t" in line:
+        raise ProtocolError("active-list fields must be separated by spaces")
 
-    for line in lines:
-        if not line or line[0] == 0x20 or line[-1] == 0x20:
-            raise ProtocolError("active-list line has invalid field separation")
-        if b"\t" in line:
-            raise ProtocolError("active-list fields must be separated by spaces")
+    fields = tuple(field for field in line.split(b" ") if field)
+    if len(fields) != 4:
+        raise ProtocolError("active-list line must contain four fields")
+    name, high_octets, low_octets, status = fields
 
-        fields = tuple(field for field in line.split(b" ") if field)
-        if len(fields) != 4:
-            raise ProtocolError("active-list line must contain four fields")
-        name, high_octets, low_octets, status = fields
+    if not _is_newsgroup_name(name):
+        raise ProtocolError("active-list group name has invalid syntax")
+    high = _parse_article_number(high_octets)
+    low = _parse_article_number(low_octets)
+    if high < low and high + 1 != low:
+        raise ProtocolError("active-list water marks have invalid ordering")
+    if not _is_token(status) or (
+        status.startswith(b"=") and not _is_newsgroup_name(status[1:])
+    ):
+        raise ProtocolError("active-list status has invalid syntax")
 
-        if not _is_newsgroup_name(name):
-            raise ProtocolError("active-list group name has invalid syntax")
-        high = _parse_article_number(high_octets)
-        low = _parse_article_number(low_octets)
-        if high < low and high + 1 != low:
-            raise ProtocolError("active-list water marks have invalid ordering")
-        if not _is_token(status) or (
-            status.startswith(b"=") and not _is_newsgroup_name(status[1:])
-        ):
-            raise ProtocolError("active-list status has invalid syntax")
-
-        groups.append(
-            ActiveGroup(
-                name=name.decode("utf-8"),
-                high=high,
-                low=low,
-                status=status.decode("utf-8"),
-            )
-        )
-
-    return tuple(groups)
+    return ActiveGroup(
+        name=name.decode("utf-8"),
+        high=high,
+        low=low,
+        status=status.decode("utf-8"),
+    )
 
 
 def _parse_group_selection(remainder: bytes) -> GroupSelection:

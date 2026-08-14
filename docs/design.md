@@ -55,6 +55,13 @@ Message-IDs and overview format descriptors are validated ASCII. Status-line
 commentary, header-derived overview values, and article content remain bytes
 because their text encoding is not reliably determined at this boundary.
 
+`LIST ACTIVE` returns an eager immutable tuple because applications need the
+parsed group catalog, but each logical multiline line is parsed as it arrives;
+the complete raw response is not retained. Memory use remains proportional to
+the final `ActiveGroup` values plus the receive buffer and longest wire line.
+After a semantic entry error, framing is drained through the terminator before
+the error is reported so the connection remains synchronized.
+
 Overview field order is explicit input to overview parsing and is not cached:
 RFC 3977 permits `LIST OVERVIEW.FMT` to return different results within one
 session. Callers can therefore choose when to rediscover it without hidden
