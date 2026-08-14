@@ -246,11 +246,15 @@ Responses `421` and `422` report that no next or previous existing article is
 available. Held RFC 3977 [erratum
 2003](https://www.rfc-editor.org/errata/eid2003) clarifies that these responses
 are not limited to reaching the reported high or low water mark and records
-the precedence of `412`, `420`, and `421`/`422`. Valid rejection responses do
-not change the selected group or current-article identity; the generic `400`
-response still closes the session. A malformed `223` or a result that does not
-move in the command's required direction makes the local and server state
-unknowably different and invalidates the connection.
+the precedence of `412`, `420`, and `421`/`422`. Responses `421` and `422`
+preserve the selected group and current-article identity. Although `412` and
+`420` do not themselves change server state, they prove that the client's
+cached selection or current-article identity was already stale: `412` clears
+both values locally, while `420` preserves the selected group and clears the
+current article. Each valid rejection leaves the connection usable; the
+generic `400` response still closes the session. A malformed `223` or a result
+that does not move in the command's required direction makes the local and
+server state unknowably different and invalidates the connection.
 
 The lowest protocol layer should preserve received octets. Higher-level
 decoding must be explicit and must not change line endings, silently replace

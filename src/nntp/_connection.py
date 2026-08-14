@@ -159,6 +159,7 @@ class Connection:
         self._greeting = greeting
         self._selected_group: GroupSelection | None = None
         self._current_article: ArticleIdentity | None = None
+        self._current_article_valid = False
 
     @property
     def greeting(self) -> StatusResponse:
@@ -327,6 +328,7 @@ class Connection:
         # Capabilities are not cached, so only selection state needs clearing.
         self._selected_group = None
         self._current_article = None
+        self._current_article_valid = False
         return response
 
     def capabilities(
@@ -376,6 +378,7 @@ class Connection:
         # GROUP resets the server's current article, but its 211 response does
         # not identify that article reliably for every legal empty-group form.
         self._current_article = None
+        self._current_article_valid = selection.estimated_count != 0
         return response, selection
 
     def article(
@@ -442,6 +445,7 @@ class Connection:
             if response.code == 412:
                 self._selected_group = None
                 self._current_article = None
+                self._current_article_valid = False
             return response, ()
 
         sock = self._socket
@@ -511,6 +515,7 @@ class Connection:
         self._authenticated = False
         self._selected_group = None
         self._current_article = None
+        self._current_article_valid = False
         article_content = self._article_content
         self._article_content = None
         if article_content is not None:
@@ -624,6 +629,7 @@ class Connection:
         # Message-ID forms never do, even when the server returns a number.
         if requested_message_id is None:
             self._current_article = identity
+            self._current_article_valid = True
         return response, identity
 
     def _navigate_article(
@@ -636,7 +642,7 @@ class Connection:
         if selection is None:
             raise ValueError("no newsgroup is selected")
         previous = self.current_article
-        if previous is None and selection.estimated_count == 0:
+        if not self._current_article_valid:
             raise ValueError("no current article is selected")
 
         response = self._command(keyword)
@@ -646,6 +652,16 @@ class Connection:
                 raise ProtocolError(
                     f"unexpected {keyword} response status {response.code}"
                 )
+            # RFC 3977 sections 6.1.3 and 6.1.4 say the rejection does not
+            # change server state. Status 412 or 420 nevertheless proves that
+            # the corresponding locally cached belief was already stale.
+            if response.code == 412:
+                self._selected_group = None
+                self._current_article = None
+                self._current_article_valid = False
+            elif response.code == 420:
+                self._current_article = None
+                self._current_article_valid = False
             return response, None
 
         try:
@@ -665,6 +681,7 @@ class Connection:
             raise
 
         self._current_article = identity
+        self._current_article_valid = True
         return response, identity
 
     def _apply_article_rejection(
@@ -676,8 +693,10 @@ class Connection:
         if response.code == 412:
             self._selected_group = None
             self._current_article = None
+            self._current_article_valid = False
         elif response.code == 420 or (response.code == 423 and target is None):
             self._current_article = None
+            self._current_article_valid = False
 
     def _finish_article_content(self, content: ArticleContent) -> None:
         if self._article_content is content:

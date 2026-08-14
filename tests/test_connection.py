@@ -3623,11 +3623,9 @@ def test_navigation_unexpected_nonfailure_status_invalidates_connection(
     [
         ("next", 421, b"no next article"),
         ("last", 422, b"no previous article"),
-        ("next", 420, b"current article number is invalid"),
-        ("last", 412, b"no newsgroup selected"),
     ],
 )
-def test_navigation_rejection_preserves_state_and_connection(
+def test_navigation_boundary_rejection_preserves_state_and_connection(
     socket_pair: tuple[socket.socket, socket.socket],
     method_name: str,
     code: int,
@@ -3658,6 +3656,60 @@ def test_navigation_rejection_preserves_state_and_connection(
     assert connection.current_article == current_article
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("method_name", "code", "comment"),
+    [
+        ("next", 412, b"no newsgroup selected"),
+        ("last", 412, b"no newsgroup selected"),
+        ("next", 420, b"current article number is invalid"),
+        ("last", 420, b"current article number is invalid"),
+    ],
+)
+def test_navigation_invalid_state_rejection_clears_stale_cache(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    code: int,
+    comment: bytes,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 30 example.group\r\n"
+        b"223 17 <article.17@example> article exists\r\n"
+        + str(code).encode()
+        + b" "
+        + comment
+        + b"\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(17)
+    selected_group = connection.selected_group
+
+    response, identity = getattr(connection, method_name)()
+
+    assert response == StatusResponse(code, comment)
+    assert identity is None
+    assert connection.selected_group == (None if code == 412 else selected_group)
+    assert connection.current_article is None
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    expected_error = (
+        "no newsgroup is selected" if code == 412 else "no current article is selected"
+    )
+    with pytest.raises(ValueError, match=expected_error):
+        getattr(connection, method_name)()
+    assert_received(
+        server,
+        b"GROUP example.group\r\n"
+        b"STAT 17\r\n"
+        + method_name.upper().encode()
+        + b"\r\nDATE\r\n",
+    )
     connection.close()
 
 
