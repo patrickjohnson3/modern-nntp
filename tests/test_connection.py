@@ -20,6 +20,11 @@ from nntp import (
     StatusResponse,
     connect,
 )
+from tests._socket_helpers import (
+    TEST_SOCKET_TIMEOUT,
+    assert_received,
+    make_socket_pair,
+)
 
 # This certificate and private key are synthetic, public test fixtures only.
 TLS_CERTIFICATE = Path(__file__).with_name("fixtures") / "starttls-cert.pem"
@@ -74,7 +79,7 @@ def use_scripted_socket(
 def socket_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[socket.socket, socket.socket]]:
-    client, server = socket.socketpair()
+    client, server = make_socket_pair()
 
     def create_connection(
         address: tuple[str, int], timeout: float | None = None
@@ -89,16 +94,6 @@ def socket_pair(
     finally:
         client.close()
         server.close()
-
-
-def assert_received(sock: socket.socket, expected: bytes) -> None:
-    received = bytearray()
-    while len(received) < len(expected):
-        chunk = sock.recv(len(expected) - len(received))
-        assert chunk
-        received.extend(chunk)
-    assert bytes(received) == expected
-
 
 def receive_test_line(sock: socket.socket) -> bytes:
     line = bytearray()
@@ -132,7 +127,7 @@ def start_tls_peer(
 
     def serve() -> None:
         tls_server: ssl.SSLSocket | None = None
-        server.settimeout(5)
+        server.settimeout(TEST_SOCKET_TIMEOUT)
         try:
             received.append(receive_test_line(server))
             server.sendall(b"382 Continue with TLS negotiation\r\n")
@@ -365,7 +360,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
     assert connection._command("DATE") == StatusResponse(111, b"20260814120000")
     connection.close()
     connection.close()
-    thread.join(timeout=5)
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert received == [b"STARTTLS\r\n", b"DATE\r\n"]
     assert server_names == ["news.example"]
@@ -404,7 +399,7 @@ def test_starttls_default_context_verifies_certificates(
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    thread.join(timeout=5)
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert received == [b"STARTTLS\r\n"]
     assert server_names == ["news.example"]
@@ -434,7 +429,7 @@ def test_starttls_verifies_original_connection_hostname(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    thread.join(timeout=5)
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert received == [b"STARTTLS\r\n"]
     assert server_names == ["other.example"]
@@ -610,7 +605,7 @@ def test_authenticate_user_pass_over_tls_preserves_selected_article_state(
     connection.close()
     connection.close()
     assert connection.authenticated is False
-    thread.join(timeout=5)
+    thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert received == [
         b"STARTTLS\r\n",

@@ -17,6 +17,7 @@ from nntp import (
     StatusResponse,
     connect,
 )
+from tests._socket_helpers import assert_received, make_socket_pair
 
 
 def test_package_root_defines_the_supported_api() -> None:
@@ -56,7 +57,7 @@ def test_package_root_defines_the_supported_api() -> None:
 def test_public_reader_workflow_uses_only_package_root_api(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client_socket, server_socket = socket.socketpair()
+    client_socket, server_socket = make_socket_pair()
 
     def create_connection(
         address: tuple[str, int], timeout: float | None = None
@@ -147,7 +148,7 @@ def test_public_reader_workflow_uses_only_package_root_api(
 
         assert connection.closed is True
         assert client_socket.fileno() == -1
-        assert server_socket.recv(len(expected_wire)) == expected_wire
+        assert_received(server_socket, expected_wire)
     finally:
         client_socket.close()
         server_socket.close()
