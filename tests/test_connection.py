@@ -207,6 +207,7 @@ def test_connect_accepts_service_available_greeting(
 
     assert connection.greeting == StatusResponse(code, line[4:-2])
     assert connection.greeting_allows_posting is greeting_allows_posting
+    assert connection.closed is False
     assert client.fileno() != -1
     connection.close()
 
@@ -311,9 +312,12 @@ def test_connection_close_is_idempotent(
     server.sendall(b"200 server ready\r\n")
     connection = connect("news.example")
 
+    assert connection.closed is False
     connection.close()
+    assert connection.closed is True
     connection.close()
 
+    assert connection.closed is True
     assert client.fileno() == -1
 
 
@@ -325,8 +329,10 @@ def test_connection_context_manager_closes_socket(
 
     with connect("news.example") as connection:
         assert isinstance(connection, Connection)
+        assert connection.closed is False
         assert client.fileno() != -1
 
+    assert connection.closed is True
     assert client.fileno() == -1
 
 
@@ -350,6 +356,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
     response = connection.starttls(trusted_test_context())
 
     assert response == StatusResponse(382, b"Continue with TLS negotiation")
+    assert connection.closed is False
     assert connection._receive_buffer == bytearray()
     assert connection.selected_group is None
     assert connection.current_article is None
@@ -391,6 +398,7 @@ def test_starttls_default_context_verifies_certificates(
     assert len(contexts) == 1
     assert contexts[0].verify_mode == ssl.CERT_REQUIRED
     assert contexts[0].check_hostname is True
+    assert connection.closed is True
     assert client.fileno() == -1
     assert connection.selected_group is None
     assert connection.current_article is None
@@ -451,6 +459,7 @@ def test_starttls_rejection_preserves_plaintext_connection_and_state(
     response = connection.starttls(trusted_test_context())
 
     assert response == StatusResponse(code, b"TLS unavailable")
+    assert connection.closed is False
     assert connection.selected_group == selection
     assert connection.current_article == identity
     assert connection._command("DATE").code == 111
@@ -560,6 +569,7 @@ def test_starttls_rejects_invalid_context_without_writing(
     with pytest.raises(TypeError, match="context must be an ssl.SSLContext"):
         connection.starttls(object())  # type: ignore[arg-type]
 
+    assert connection.closed is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"DATE\r\n")
@@ -1319,6 +1329,7 @@ def test_command_protocol_failure_invalidates_session(
     with pytest.raises(ProtocolError, match=message):
         connection._command("XTEST")
 
+    assert connection.closed is True
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
@@ -1375,6 +1386,7 @@ def test_command_send_failure_invalidates_session(
     with pytest.raises(OSError):
         connection._command("XTEST")
 
+    assert connection.closed is True
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
@@ -2080,6 +2092,7 @@ def test_list_active_drains_remainder_after_late_semantic_error(
     with pytest.raises(ProtocolError, match="article number has invalid syntax"):
         connection.list_active()
 
+    assert connection.closed is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
@@ -2186,6 +2199,7 @@ def test_list_active_returns_rejection_without_reading_body_or_closing(
 
     assert response == StatusResponse(503, b"active list unavailable")
     assert groups == ()
+    assert connection.closed is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
     assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
@@ -2207,6 +2221,7 @@ def test_list_active_multiline_failure_invalidates_connection(
     with pytest.raises(ConnectionError, match="closed before complete response line"):
         connection.list_active()
 
+    assert connection.closed is True
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.list_active()

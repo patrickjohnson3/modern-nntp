@@ -174,6 +174,11 @@ class Connection:
         return self._greeting.code == 200
 
     @property
+    def closed(self) -> bool:
+        """Whether this connection has been closed or invalidated locally."""
+        return self._socket is None
+
+    @property
     def selected_group(self) -> GroupSelection | None:
         """The currently selected group, if known."""
         return self._selected_group

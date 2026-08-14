@@ -108,6 +108,7 @@ def test_public_reader_workflow_uses_only_package_root_api(
 
     try:
         with connect("news.example", timeout=5) as connection:
+            assert connection.closed is False
             assert connection.greeting == StatusResponse(200, b"server ready")
             assert connection.greeting_allows_posting
 
@@ -141,7 +142,10 @@ def test_public_reader_workflow_uses_only_package_root_api(
 
             with pytest.raises(AttributeError):
                 connection.selected_group = None
+            with pytest.raises(AttributeError):
+                connection.closed = False
 
+        assert connection.closed is True
         assert client_socket.fileno() == -1
         assert server_socket.recv(len(expected_wire)) == expected_wire
     finally:

@@ -65,6 +65,9 @@ Valid server rejections are normally returned as status results. Malformed
 protocol input and transport failures raise exceptions. Status commentary,
 overview values, and article content remain `bytes`; RFC-defined identifiers
 such as group names, capability tokens, and article Message-IDs are `str`.
+After catching an error, callers can inspect the read-only `Connection.closed`
+property to learn whether the client closed or invalidated the connection.
+It does not predict an undetected remote disconnect.
 
 ## Public API
 

@@ -127,7 +127,10 @@ class hierarchy.
 
 Connection ownership must be explicit. A client that opens a socket closes it,
 supports deterministic cleanup through a context manager, and remains safe to
-close more than once. Thread safety is not promised; callers may use separate
+close more than once. Its read-only `closed` property derives from the owned
+socket reference, which is cleared by every explicit close and existing fatal
+invalidation path; it does not add a second lifecycle flag or proactively test
+remote-peer liveness. Thread safety is not promised; callers may use separate
 clients in separate threads.
 
 ## Security
