@@ -7,9 +7,9 @@ and has zero runtime dependencies.
 
 ## Status
 
-The project is usable for core reader and posting workflows, but its public API
-is still alpha and may change before the first release. The package version
-remains `0.0.0` until a release policy is chosen.
+Version `0.1.0` is the first consumable release. The project is usable for core
+reader and posting workflows, but its public API remains alpha and may change
+in later releases.
 
 ## Development installation
 
