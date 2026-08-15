@@ -267,7 +267,7 @@ def test_receive_buffer_retains_later_protocol_lines(
 
     assert first == StatusResponse(111, b"20260814120000")
     assert second == StatusResponse(111, b"20260814120001")
-    assert scripted.recv_sizes == [8192]
+    assert scripted.recv_sizes == [512]
     assert scripted.sent == b"DATE\r\nDATE\r\n"
     connection.close()
 
@@ -375,7 +375,7 @@ def test_read_multiline_handles_partial_socket_reads(
 
     assert connection._command("XBLOCK") == StatusResponse(190, b"data follows")
     assert connection._read_multiline() == b"a line split across reads\r\n"
-    assert scripted.recv_sizes == [8192, 8192, 8192, 8192]
+    assert scripted.recv_sizes == [512, 495, 8192, 8192]
     assert scripted.sent == b"XBLOCK\r\n"
     connection.close()
 

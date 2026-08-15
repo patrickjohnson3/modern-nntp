@@ -80,12 +80,15 @@ protocol bytes.
 
 ## Overview data
 
-RFC 3977 standardizes `OVER` and `LIST OVERVIEW.FMT`; the older `XOVER`
-command from RFC 2980 is not used as a fallback. The `OVER` capability
-advertises both modern commands, while the `LIST` capability independently
-lists `OVERVIEW.FMT` among the available `LIST` variants. Capability discovery
-is advisory for clients: a server must not require a prior `CAPABILITIES`
-command before accepting an advertised operation.
+RFC 3977 standardizes `OVER` and `LIST OVERVIEW.FMT`. The older `XOVER`
+command from RFC 2980 is available only through an explicit compatibility
+method and is never used as a hidden fallback. Both operations share the same
+`OverviewFormat` validation, byte-preserving parser, and `OverviewRecord`
+result. Standards-based `OVER` remains the primary operation. The `OVER`
+capability advertises both modern commands, while the `LIST` capability
+independently lists `OVERVIEW.FMT` among the available `LIST` variants.
+Capability discovery is advisory for clients: a server must not require a
+prior `CAPABILITIES` command before accepting an advertised operation.
 
 Overview records are interpreted using a recently obtained `LIST
 OVERVIEW.FMT` response rather than a fixed local field order. The response's
@@ -107,6 +110,55 @@ existing articles is represented by status 423, not by an empty successful
 requires clients to accept values that are not UTF-8. Article numbers and the
 two mandatory decimal metadata values are converted to integers only after
 their wire syntax has been validated.
+
+The compatibility `XOVER` method supports the same numeric and range target
+forms needed by reader integrations. RFC 2980 uses status 420 rather than 423
+when a requested range has no articles. Valid legacy and generic rejection
+responses remain inspectable, and an empty successful 224 block is malformed.
+Callers decide whether and when to retry a rejected `OVER` with `XOVER`.
+
+## Header field retrieval
+
+RFC 3977 Section 8.5 standardizes `HDR` for a named header or metadata field.
+`Connection.hdr()` accepts a current article, an article number, a numeric
+range, or a Message-ID. Numeric/current forms require a selected group, and the
+current form follows the same confirmed-current validation used elsewhere.
+Field names are validated as ASCII header names without a colon or metadata
+names with a leading colon before any command is sent.
+
+A successful 225 response is parsed incrementally into immutable
+`HeaderValue(article_number, value)` records. Article numbers are validated
+against the requested target; values remain bytes. Empty field contents are
+preserved. Semantic row failures are reported only after the multiline block
+has been drained, while framing loss invalidates the connection. Status 412
+clears stale group/article state, and a 420 response to the current form clears
+stale current-article state. Other complete 4xx/5xx responses, including 423,
+430, and 503, retain their code and commentary without consuming a body.
+
+`Connection.xhdr()` is a narrowly scoped RFC 2980 Section 2.6 compatibility
+operation for numeric ranges, individual article numbers, and the current
+article. It accepts header names, not RFC 3977 metadata names, expects the
+legacy 221 success status, and accepts the extension's one-or-more-space row
+separator. It deliberately omits the obsolete Message-ID form, whose response
+replaces the numeric row key with a Message-ID and is not needed by the reader
+integration. `HDR` remains the standards-based primary operation; callers
+select `XHDR` explicitly when server interoperability requires it.
+
+## Implicit TLS
+
+RFC 8143 Sections 2 and A.2 define implicit TLS as negotiating TLS immediately
+after opening the connection, before any NNTP greeting or command, normally on
+TCP port 563. `connect_tls()` implements that sequence and then passes the
+protected socket through the same greeting parsing and validation path as a
+plaintext connection.
+
+The default context comes from `ssl.create_default_context()`, using system
+trust with certificate and hostname verification. The connection hostname is
+passed as `server_hostname` for both SNI and identity checking. The ordinary
+connection timeout also governs the TLS handshake and later socket I/O. A
+caller-supplied `ssl.SSLContext` is an explicit policy choice. Handshake,
+certificate, hostname, malformed-greeting, rejected-greeting, and premature-EOF
+failures all close the owned transport deterministically.
 
 ## STARTTLS
 
@@ -225,6 +277,20 @@ status-line identity. Valid 4xx and 5xx command responses do not consume a
 multiline block.
 No article, header, MIME, or charset validation occurs at this boundary;
 non-conformant stored articles remain opaque bytes for higher layers to handle.
+
+`article()`, `head()`, and `body()` accept an optional keyword-only
+`max_line_octets`. `None` preserves RFC 3977's unbounded multiline-line
+behavior. A non-negative integer limits each logical content line after
+dot-unstuffing and excluding its CRLF; zero therefore permits only empty
+content lines. The receiver allows at most that logical size plus one possible
+wire dot-stuffing octet and CRLF for a content-line read, and limits each such
+socket read to the remaining allowance. Any content already read together with
+the preceding status line is independently bounded by that status line's
+512-octet read. An oversized or unterminated line is therefore rejected before
+an arbitrarily large line is materialized, and the connection is closed because
+unread multiline framing cannot be reused. The option is a per-line safety
+bound, not a total article byte or line-count limit; callers can enforce total
+policy incrementally while consuming the stream.
 
 ## Article posting
 

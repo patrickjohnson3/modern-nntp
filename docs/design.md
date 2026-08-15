@@ -31,7 +31,7 @@ they have distinct responsibilities and tests.
 
 The implementation should have one clear path for each of these operations:
 
-1. connect and validate the greeting;
+1. connect over plaintext or implicit TLS and validate the greeting;
 2. encode and send one command;
 3. read and validate one status line;
 4. read a multiline block when that command and status require it;
@@ -74,6 +74,16 @@ plus the longest wire line; callers should use bounded ranges when response
 size matters. Overview itself does not expose a stream because its
 bounded-range use and immutable record result do not require one.
 
+The legacy `XOVER` interoperability method deliberately shares the overview
+parsing and result path, but callers must choose it explicitly; a rejected
+`OVER` does not trigger a hidden fallback. `HDR` field results are accumulated
+eagerly into immutable `HeaderValue` records while each multiline row is
+parsed as it arrives. Header-derived values remain bytes. The narrowly scoped
+legacy `XHDR` method uses the same result model for numeric ranges and the
+current article; its Message-ID form is omitted because that obsolete form
+changes the row identifier from an article number to a Message-ID and is not
+needed by the current integration.
+
 Article retrieval is that first streaming use case. `ARTICLE`, `HEAD`, and
 `BODY` return a synchronous, one-shot iterator of dot-unstuffed lines with
 their CRLF endings preserved. The connection cannot issue another command
@@ -81,15 +91,19 @@ until the iterator reaches the multiline terminator. Exhausting it restores
 normal command use; calling `close()` or leaving its context manager before
 exhaustion closes the connection because unread data cannot be distinguished
 safely from a later response. This keeps memory use proportional to the
-longest received line rather than the complete article. `STAT` shares article
-identity and targeting rules but has no content stream.
+longest received line rather than the complete article. Callers may also set
+`max_line_octets` on each retrieval; the optional bound is enforced while
+receiving a line, before an arbitrarily large logical line is materialized.
+`STAT` shares article identity and targeting rules but has no content stream.
 
 Each connection owns a receive buffer and reads the socket in fixed-size
 chunks. A line read consumes through one CRLF and retains later octets for the
 next protocol line. RFC 3977 imposes no generic maximum on multiline data
-lines, so the buffer can grow to the size of the longest unterminated data
-line. This deliberate limitation avoids imposing a non-standard limit;
-closing or invalidating the connection discards all buffered octets.
+lines, so unbounded multiline operations can grow to the size of the longest
+unterminated data line. Article callers that need a resource policy can opt
+into a per-logical-line bound without imposing a non-standard global limit on
+other users. Crossing that bound is a fatal framing failure; closing or
+invalidating the connection discards all buffered octets.
 
 Posting accepts one complete immutable `bytes` value in canonical NNTP article
 form. This deliberately keeps article composition and semantic validation out
@@ -138,12 +152,15 @@ threads.
 ## Security
 
 TLS uses `ssl.SSLContext` with certificate and hostname verification enabled by
-default. `STARTTLS` directly replaces the socket owned by `Connection` after a
-successful handshake; it does not introduce a separate transport layer. A
-caller-supplied context is accepted as an explicit TLS-policy choice. After a
-server accepts the upgrade, any negotiation failure closes the connection, and
-a successful negotiation clears selected group/article state. Capabilities and
-overview formats remain uncached, so callers choose when to rediscover them.
+default. `connect_tls()` wraps the newly opened socket before reading the
+normal NNTP greeting; `STARTTLS` directly replaces the socket owned by
+`Connection` after a successful handshake. Neither introduces a separate
+transport layer. A caller-supplied context is accepted as an explicit
+TLS-policy choice. Implicit-TLS handshake or greeting failure deterministically
+closes the owned transport. After a server accepts STARTTLS, any negotiation
+failure closes the connection, and a successful negotiation clears selected
+group/article state. Capabilities and overview formats remain uncached, so
+callers choose when to rediscover them.
 Authentication credentials are caller-provided, retained no longer than
 needed, and redacted from all representations and diagnostics. USER/PASS uses
 a direct method rather than an authentication-provider abstraction. It

@@ -1,0 +1,509 @@
+import socket
+
+import pytest
+
+from nntp import HeaderValue, ProtocolError, StatusResponse, connect
+from tests._socket_helpers import assert_received
+
+
+def test_hdr_parses_range_values_as_bytes_and_preserves_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 12 example.group\r\n"
+        b"223 10 <article.10@example>\r\n"
+        b"225 headers follow\r\n"
+        b"10 first,second\r\n"
+        b"11\r\n"
+        b"12 legacy-\xff\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    selection = connection.selected_group
+    current = connection.current_article
+
+    response, values = connection.hdr("Newsgroups", (10, 12))
+
+    assert response == StatusResponse(225, b"headers follow")
+    assert values == (
+        HeaderValue(10, b"first,second"),
+        HeaderValue(11, b""),
+        HeaderValue(12, b"legacy-\xff"),
+    )
+    assert connection.selected_group == selection
+    assert connection.current_article == current
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(
+        server,
+        b"GROUP example.group\r\nSTAT 10\r\nHDR Newsgroups 10-12\r\n",
+    )
+    connection.close()
+
+
+def test_hdr_message_id_needs_no_group_and_accepts_zero_article_number(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n225 header follows\r\n0 subject value\r\n.\r\n"
+    )
+    connection = connect("news.example")
+
+    response, values = connection.hdr("Subject", "<article@example>")
+
+    assert response.code == 225
+    assert values == (HeaderValue(0, b"subject value"),)
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert_received(server, b"HDR Subject <article@example>\r\n")
+    connection.close()
+
+
+def test_hdr_message_id_rejects_article_number_without_selected_group(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"225 header follows\r\n"
+        b"42 subject value\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="article number without a group"):
+        connection.hdr("Subject", "<article@example>")
+
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_hdr_current_article_uses_confirmed_group_current_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"225 header follows\r\n"
+        b"42 123\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, values = connection.hdr(":bytes")
+
+    assert response.code == 225
+    assert values == (HeaderValue(42, b"123"),)
+    assert_received(server, b"GROUP example.group\r\nHDR :bytes\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize("status", [423, 500, 501, 503])
+def test_hdr_range_rejection_preserves_status_state_and_connection(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 10 10 example.group\r\n"
+        b"223 10 <article.10@example>\r\n"
+        + f"{status} HDR unavailable with details\r\n".encode()
+        + b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    selection = connection.selected_group
+    current = connection.current_article
+
+    response, values = connection.hdr("Subject", (10, 12))
+
+    assert response == StatusResponse(status, b"HDR unavailable with details")
+    assert values == ()
+    assert connection.selected_group == selection
+    assert connection.current_article == current
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_hdr_message_id_rejection_preserves_server_information(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"430 exact article is unavailable\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+
+    response, values = connection.hdr("Subject", "<missing@example>")
+
+    assert response == StatusResponse(430, b"exact article is unavailable")
+    assert values == ()
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_hdr_412_clears_stale_selection_but_keeps_connection_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 10 10 example.group\r\n"
+        b"223 10 <article.10@example>\r\n"
+        b"412 no group selected\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+
+    response, values = connection.hdr("Subject", (10, 12))
+
+    assert response == StatusResponse(412, b"no group selected")
+    assert values == ()
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_hdr_current_420_clears_current_article_only(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 10 10 example.group\r\n"
+        b"223 10 <article.10@example>\r\n"
+        b"420 current article invalid\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    selection = connection.selected_group
+
+    response, values = connection.hdr("Subject")
+
+    assert response == StatusResponse(420, b"current article invalid")
+    assert values == ()
+    assert connection.selected_group == selection
+    assert connection.current_article is None
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"not-a-number value\r\n", "invalid syntax"),
+        (b"0 value\r\n", "out of range"),
+        (b"10 value\twith-tab\r\n", "contains a tab"),
+        (b"13 outside\r\n", "outside the request"),
+        (b"10 first\r\n10 duplicate\r\n", "duplicate article number"),
+        (b"", "contains no values"),
+    ],
+)
+def test_hdr_malformed_success_drains_framing_before_reporting_error(
+    socket_pair: tuple[socket.socket, socket.socket], body: bytes, message: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 12 example.group\r\n"
+        b"225 headers follow\r\n" + body + b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.hdr("Subject", (10, 12))
+
+    assert connection._command("DATE").code == 111
+    assert connection.selected_group is not None
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nHDR Subject 10-12\r\nDATE\r\n")
+    connection.close()
+
+
+def test_hdr_premature_eof_invalidates_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 10 10 example.group\r\n"
+        b"225 headers follow\r\n"
+        b"10 unterminated"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.hdr("Subject", 10)
+
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+@pytest.mark.parametrize("field", ["", "Subject:", ":", "Sub ject", "Sübject"])
+def test_hdr_rejects_invalid_field_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket], field: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n211 1 10 10 example.group\r\n111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ValueError, match="header field"):
+        connection.hdr(field, 10)
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
+    connection.close()
+
+
+def test_xhdr_compatibility_parses_numeric_range_independently_from_hdr(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 20 21 example.group\r\n"
+        b"221 legacy headers follow\r\n"
+        b"20   first,second\r\n"
+        b"21 legacy-\xff\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, values = connection.xhdr("Newsgroups", (20, 21))
+
+    assert response == StatusResponse(221, b"legacy headers follow")
+    assert values == (
+        HeaderValue(20, b"first,second"),
+        HeaderValue(21, b"legacy-\xff"),
+    )
+    assert_received(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize("status", [420, 500, 501, 502])
+def test_xhdr_range_rejection_preserves_details_and_connection(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"223 20 <article.20@example>\r\n"
+        + f"{status} legacy command unavailable\r\n".encode()
+        + b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(20)
+    selection = connection.selected_group
+    current = connection.current_article
+
+    response, values = connection.xhdr("Newsgroups", (20, 21))
+
+    assert response == StatusResponse(status, b"legacy command unavailable")
+    assert values == ()
+    assert connection.selected_group == selection
+    assert connection.current_article == current
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_xhdr_412_clears_stale_selection_but_keeps_connection_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"412 no group selected\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, values = connection.xhdr("Newsgroups", (20, 21))
+
+    assert response == StatusResponse(412, b"no group selected")
+    assert values == ()
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_xhdr_current_420_clears_current_article_only(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"223 20 <article.20@example>\r\n"
+        b"420 current article unavailable\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(20)
+    selection = connection.selected_group
+
+    response, values = connection.xhdr("Newsgroups")
+
+    assert response == StatusResponse(420, b"current article unavailable")
+    assert values == ()
+    assert connection.selected_group == selection
+    assert connection.current_article is None
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_xhdr_malformed_success_drains_block_and_keeps_connection_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"221 legacy headers follow\r\n"
+        b"invalid legacy row\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="invalid syntax"):
+        connection.xhdr("Newsgroups", (20, 21))
+
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("method_name", "success_code"),
+    [("hdr", 225), ("xhdr", 221)],
+)
+def test_header_commands_reject_unexpected_nonfailure_status_and_close(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    success_code: int,
+) -> None:
+    client, server = socket_pair
+    unexpected = 224 if success_code == 225 else 225
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        + f"{unexpected} unexpected response\r\n".encode()
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    method = getattr(connection, method_name)
+    with pytest.raises(
+        ProtocolError,
+        match=rf"unexpected {method_name.upper()} response status {unexpected}",
+    ):
+        method("Subject", 20)
+
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+def test_xhdr_premature_eof_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"221 legacy headers follow\r\n"
+        b"20 incomplete"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.xhdr("Newsgroups", 20)
+
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+def test_xhdr_rejects_message_id_form_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(TypeError, match="XHDR target"):
+        connection.xhdr("Subject", "<article@example>")  # type: ignore[arg-type]
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"DATE\r\n")
+    connection.close()
+
+
+def test_xhdr_rejects_standardized_metadata_name_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ValueError, match="header field"):
+        connection.xhdr(":bytes", 20)
+
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
+    connection.close()

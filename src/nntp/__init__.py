@@ -7,10 +7,12 @@ from ._connection import (
     Connection,
     GreetingRejected,
     GroupSelection,
+    HeaderValue,
     OverviewFormat,
     OverviewRecord,
     ProtocolError,
     connect,
+    connect_tls,
 )
 from ._response import ResponseClass, StatusResponse
 
@@ -21,10 +23,12 @@ __all__ = (
     "Connection",
     "GreetingRejected",
     "GroupSelection",
+    "HeaderValue",
     "OverviewFormat",
     "OverviewRecord",
     "ProtocolError",
     "ResponseClass",
     "StatusResponse",
     "connect",
+    "connect_tls",
 )

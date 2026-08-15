@@ -17,6 +17,7 @@ from ._response import (
 )
 
 _DEFAULT_PORT = 119
+_DEFAULT_TLS_PORT = 563
 _RECEIVE_CHUNK_OCTETS = 8192
 _MAX_COMMAND_LINE_OCTETS = 512
 _MAX_COMMAND_ARGUMENTS_OCTETS = 497
@@ -86,12 +87,29 @@ class ArticleIdentity:
     message_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class HeaderValue:
+    """One article-number and field-value pair returned by ``HDR`` or ``XHDR``."""
+
+    article_number: int
+    value: bytes
+
+
 class ArticleContent(Iterator[bytes]):
     """One-shot iterator over an article's dot-unstuffed CRLF-terminated lines."""
 
-    def __init__(self, connection: Connection, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        connection: Connection,
+        sock: socket.socket,
+        max_line_octets: int | None = None,
+    ) -> None:
         self._connection: Connection | None = connection
-        self._lines = _iter_multiline_lines(sock, connection._receive_buffer)
+        self._lines = _iter_multiline_lines(
+            sock,
+            connection._receive_buffer,
+            max_line_octets=max_line_octets,
+        )
         self._complete = False
         self._closed = False
 
@@ -433,22 +451,37 @@ class Connection:
         return response, selection
 
     def article(
-        self, target: int | str | None = None
+        self,
+        target: int | str | None = None,
+        *,
+        max_line_octets: int | None = None,
     ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
         """Retrieve an entire article as a synchronous line stream."""
-        return self._article_content_command("ARTICLE", 220, target)
+        return self._article_content_command(
+            "ARTICLE", 220, target, max_line_octets=max_line_octets
+        )
 
     def head(
-        self, target: int | str | None = None
+        self,
+        target: int | str | None = None,
+        *,
+        max_line_octets: int | None = None,
     ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
         """Retrieve an article's header block as a synchronous line stream."""
-        return self._article_content_command("HEAD", 221, target)
+        return self._article_content_command(
+            "HEAD", 221, target, max_line_octets=max_line_octets
+        )
 
     def body(
-        self, target: int | str | None = None
+        self,
+        target: int | str | None = None,
+        *,
+        max_line_octets: int | None = None,
     ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
         """Retrieve an article's body as a synchronous line stream."""
-        return self._article_content_command("BODY", 222, target)
+        return self._article_content_command(
+            "BODY", 222, target, max_line_octets=max_line_octets
+        )
 
     def stat(
         self, target: int | str | None = None
@@ -482,6 +515,38 @@ class Connection:
         overview_format: OverviewFormat,
     ) -> tuple[StatusResponse, tuple[OverviewRecord, ...]]:
         """Request overview records for one article or an article range."""
+        return self._overview_command("OVER", target, overview_format)
+
+    def xover(
+        self,
+        target: int | tuple[int, int | None],
+        overview_format: OverviewFormat,
+    ) -> tuple[StatusResponse, tuple[OverviewRecord, ...]]:
+        """Request overview records using the legacy ``XOVER`` extension."""
+        return self._overview_command("XOVER", target, overview_format)
+
+    def hdr(
+        self,
+        field: str,
+        target: int | tuple[int, int | None] | str | None = None,
+    ) -> tuple[StatusResponse, tuple[HeaderValue, ...]]:
+        """Request one standardized header or metadata field with ``HDR``."""
+        return self._header_values_command("HDR", 225, field, target)
+
+    def xhdr(
+        self,
+        field: str,
+        target: int | tuple[int, int | None] | None = None,
+    ) -> tuple[StatusResponse, tuple[HeaderValue, ...]]:
+        """Request a numeric/current field using the legacy ``XHDR`` extension."""
+        return self._header_values_command("XHDR", 221, field, target)
+
+    def _overview_command(
+        self,
+        keyword: str,
+        target: int | tuple[int, int | None],
+        overview_format: OverviewFormat,
+    ) -> tuple[StatusResponse, tuple[OverviewRecord, ...]]:
         if self._socket is None:
             raise ConnectionError("connection is closed")
         if self.selected_group is None:
@@ -491,9 +556,9 @@ class Connection:
         _validate_overview_format(overview_format)
 
         argument = _format_overview_target(target)
-        response = self._command("OVER", argument)
+        response = self._command(keyword, argument)
         if response.code != 224:
-            self._require_failure_response(response, "OVER")
+            self._require_failure_response(response, keyword)
             # RFC 3977 section 8.3.2: 412 confirms that the server no longer
             # has a valid selected group, even if local state said otherwise.
             if response.code == 412:
@@ -542,10 +607,108 @@ class Connection:
         if parse_error is not None:
             raise parse_error
         if not records:
-            # A numeric range with no articles requires 423, not an empty
-            # successful block (RFC 3977 section 8.3.2).
-            raise ProtocolError("successful OVER response contains no records")
+            # Standards-based OVER requires 423 and legacy XOVER defines 420
+            # when a range has no articles; neither permits an empty success.
+            raise ProtocolError(f"successful {keyword} response contains no records")
         return response, tuple(records)
+
+    def _header_values_command(
+        self,
+        keyword: str,
+        success_code: int,
+        field: str,
+        target: int | tuple[int, int | None] | str | None,
+    ) -> tuple[StatusResponse, tuple[HeaderValue, ...]]:
+        if self._socket is None:
+            raise ConnectionError("connection is closed")
+
+        field_argument = _format_header_field(
+            field, allow_metadata=keyword == "HDR"
+        )
+        argument, requested_message_id = _format_header_target(
+            target, allow_message_id=keyword == "HDR"
+        )
+        if requested_message_id is None:
+            if self.selected_group is None:
+                raise ValueError("no newsgroup is selected")
+            if target is None and not self._current_article_valid:
+                raise ValueError("no current article is selected")
+
+        response = self._command(
+            keyword,
+            field_argument,
+            *(() if argument is None else (argument,)),
+        )
+        if response.code != success_code:
+            self._require_failure_response(response, keyword)
+            if response.code == 412:
+                self._selected_group = None
+                self._current_article = None
+                self._current_article_valid = False
+            elif response.code == 420 and target is None:
+                self._current_article = None
+                self._current_article_valid = False
+            return response, ()
+
+        sock = self._socket
+        if sock is None:  # pragma: no cover - success cannot close the socket.
+            raise ConnectionError("connection is closed")
+
+        values: list[HeaderValue] = []
+        seen_numbers: set[int] = set()
+        parse_error: ProtocolError | None = None
+        try:
+            # RFC 3977 section 8.5 returns one value per existing article.
+            # Parse incrementally and drain after semantic errors so complete
+            # framing remains reusable, matching other eager multiline APIs.
+            for line in _iter_multiline_lines(sock, self._receive_buffer):
+                if parse_error is not None:
+                    continue
+                try:
+                    value = _parse_header_value(
+                        line,
+                        allow_zero=requested_message_id is not None,
+                        legacy_xhdr=keyword == "XHDR",
+                    )
+                    if value.article_number in seen_numbers:
+                        raise ProtocolError(
+                            f"{keyword} response contains a duplicate article number"
+                        )
+                    if (
+                        requested_message_id is not None
+                        and self.selected_group is None
+                        and value.article_number != 0
+                    ):
+                        raise ProtocolError(
+                            "HDR response returned an article number without a group"
+                        )
+                    if not _header_target_contains(
+                        target,
+                        value.article_number,
+                        current_article=self.current_article,
+                    ):
+                        raise ProtocolError(
+                            f"{keyword} response article number is outside the request"
+                        )
+                except ProtocolError as exc:
+                    parse_error = exc
+                    values.clear()
+                else:
+                    values.append(value)
+                    seen_numbers.add(value.article_number)
+        except BaseException:
+            self.close()
+            raise
+
+        if parse_error is not None:
+            raise parse_error
+        if not values:
+            raise ProtocolError(f"successful {keyword} response contains no values")
+        if not isinstance(target, tuple) and len(values) != 1:
+            raise ProtocolError(
+                f"successful {keyword} response contains multiple values"
+            )
+        return response, tuple(values)
 
     def _read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
@@ -645,8 +808,16 @@ class Connection:
         return _redact_authinfo_response(response)
 
     def _article_content_command(
-        self, keyword: str, success_code: int, target: int | str | None
+        self,
+        keyword: str,
+        success_code: int,
+        target: int | str | None,
+        *,
+        max_line_octets: int | None,
     ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
+        if self._socket is None:
+            raise ConnectionError("connection is closed")
+        max_line_octets = _validate_article_line_limit(max_line_octets)
         response, identity = self._article_status_command(
             keyword, success_code, target
         )
@@ -656,7 +827,7 @@ class Connection:
         sock = self._socket
         if sock is None:  # pragma: no cover - success cannot close the socket.
             raise ConnectionError("connection is closed")
-        content = ArticleContent(self, sock)
+        content = ArticleContent(self, sock, max_line_octets)
         self._article_content = content
         return response, identity, content
 
@@ -803,21 +974,56 @@ def connect(
 ) -> Connection:
     """Open a blocking TCP connection and validate its initial greeting."""
     sock = socket.create_connection((host, port), timeout)
-    receive_buffer = bytearray()
     try:
-        greeting = _receive_status_response(sock, receive_buffer)
-
-        # RFC 3977 section 5.1 permits only these four greeting codes.
-        if greeting.code in (200, 201):
-            connection = Connection(sock, greeting, host)
-            connection._receive_buffer = receive_buffer
-            return connection
-        if greeting.code in (400, 502):
-            raise GreetingRejected(greeting)
-        raise ProtocolError(f"unexpected initial greeting status {greeting.code}")
+        return _receive_greeting(sock, host, tls_active=False)
     except BaseException:
         sock.close()
         raise
+
+
+def connect_tls(
+    host: str,
+    port: int = _DEFAULT_TLS_PORT,
+    timeout: float | None = None,
+    context: ssl.SSLContext | None = None,
+) -> Connection:
+    """Open an implicit-TLS NNTP connection and validate its greeting."""
+    if context is not None and not isinstance(context, ssl.SSLContext):
+        raise TypeError("context must be an ssl.SSLContext")
+
+    tls_context = context if context is not None else ssl.create_default_context()
+    sock = socket.create_connection((host, port), timeout)
+    try:
+        # RFC 8143 sections 3.3, A.2, and A.5 require immediate TLS on the
+        # dedicated service, SNI, and identity verification for the host.
+        tls_sock = tls_context.wrap_socket(sock, server_hostname=host)
+    except BaseException:
+        sock.close()
+        raise
+
+    try:
+        return _receive_greeting(tls_sock, host, tls_active=True)
+    except BaseException:
+        tls_sock.close()
+        raise
+
+
+def _receive_greeting(
+    sock: socket.socket, host: str, *, tls_active: bool
+) -> Connection:
+    receive_buffer = bytearray()
+    greeting = _receive_status_response(sock, receive_buffer)
+
+    # RFC 3977 section 5.1 permits only these four greeting codes, including
+    # after RFC 8143 implicit TLS negotiation has completed.
+    if greeting.code in (200, 201):
+        connection = Connection(sock, greeting, host)
+        connection._receive_buffer = receive_buffer
+        connection._tls_active = tls_active
+        return connection
+    if greeting.code in (400, 502):
+        raise GreetingRejected(greeting)
+    raise ProtocolError(f"unexpected initial greeting status {greeting.code}")
 
 
 def _encode_command(keyword: str, arguments: tuple[str, ...]) -> bytes:
@@ -1168,6 +1374,74 @@ def _parse_overview_record(
     )
 
 
+def _format_header_field(field: str, *, allow_metadata: bool) -> str:
+    if not isinstance(field, str):
+        raise TypeError("header field must be str")
+    try:
+        encoded = field.encode("ascii")
+    except UnicodeEncodeError:
+        raise ValueError("header field must be ASCII") from None
+    if not (
+        _is_header_name(encoded)
+        or (allow_metadata and _is_metadata_name(encoded))
+    ):
+        raise ValueError("header field has invalid syntax")
+    return field
+
+
+def _format_header_target(
+    target: int | tuple[int, int | None] | str | None,
+    *,
+    allow_message_id: bool,
+) -> tuple[str | None, str | None]:
+    if target is None:
+        return None, None
+    if isinstance(target, str):
+        if not allow_message_id:
+            raise TypeError(
+                "XHDR target must be an article number, a two-item range, or None"
+            )
+        argument, message_id = _format_article_target(target)
+        return argument, message_id
+    return _format_overview_target(target), None
+
+
+def _parse_header_value(
+    line: bytes, *, allow_zero: bool, legacy_xhdr: bool
+) -> HeaderValue:
+    number_octets, separator, value = line.partition(b" ")
+    article_number = _parse_article_number(number_octets)
+    if article_number > _MAX_ARTICLE_NUMBER or (
+        article_number == 0 and (not allow_zero or number_octets != b"0")
+    ):
+        raise ProtocolError("header value article number is out of range")
+    if b"\t" in value:
+        raise ProtocolError("header value contains a tab")
+    if not separator:
+        value = b""
+    elif legacy_xhdr:
+        # RFC 2980 section 2.6 permits one or more separating spaces.
+        value = value.lstrip(b" ")
+    return HeaderValue(article_number=article_number, value=value)
+
+
+def _header_target_contains(
+    target: int | tuple[int, int | None] | str | None,
+    article_number: int,
+    *,
+    current_article: ArticleIdentity | None,
+) -> bool:
+    if isinstance(target, str):
+        return True
+    if isinstance(target, tuple):
+        return _overview_target_contains(
+            _format_overview_target(target), article_number
+        )
+    if isinstance(target, int) and not isinstance(target, bool):
+        return article_number == target
+    return current_article is None or article_number == current_article.article_number
+
+
 def _format_article_target(target: int | str | None) -> tuple[str | None, str | None]:
     if target is None:
         return None, None
@@ -1275,6 +1549,16 @@ def _validate_requested_article_number(value: object) -> int:
     return int(value)
 
 
+def _validate_article_line_limit(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("max_line_octets must be int or None")
+    if value < 0:
+        raise ValueError("max_line_octets must not be negative")
+    return value
+
+
 def _overview_target_contains(target: str, article_number: int) -> bool:
     first_octets, separator, last_octets = target.partition("-")
     first = int(first_octets)
@@ -1376,10 +1660,25 @@ def _receive_multiline_body(
 
 
 def _iter_multiline_lines(
-    sock: socket.socket, receive_buffer: bytearray
+    sock: socket.socket,
+    receive_buffer: bytearray,
+    *,
+    max_line_octets: int | None = None,
 ) -> Iterator[bytes]:
     while True:
-        line = _read_line(sock, receive_buffer)
+        # A bounded logical line can require one additional wire octet for
+        # dot-stuffing, plus CRLF. Limiting the read at that boundary prevents
+        # an unterminated peer line from growing the receive buffer without
+        # bound. RFC 3977 section 3.1.1 otherwise defines no generic limit.
+        wire_limit = None if max_line_octets is None else max_line_octets + 3
+        try:
+            line = _read_line(sock, receive_buffer, wire_limit)
+        except ProtocolError as exc:
+            if max_line_octets is None:
+                raise
+            raise ProtocolError(
+                f"multiline data line exceeds {max_line_octets} octets"
+            ) from exc
         if not line.endswith(b"\r\n"):
             raise ProtocolError("multiline data line must end with CRLF")
 
@@ -1390,6 +1689,10 @@ def _iter_multiline_lines(
             return
         if content.startswith(b"."):
             content = content[1:]
+        if max_line_octets is not None and len(content) > max_line_octets:
+            raise ProtocolError(
+                f"multiline data line exceeds {max_line_octets} octets"
+            )
         yield content
 
 
@@ -1411,7 +1714,12 @@ def _read_line(
         if max_octets is not None and len(receive_buffer) >= max_octets:
             break
 
-        chunk = sock.recv(_RECEIVE_CHUNK_OCTETS)
+        receive_octets = _RECEIVE_CHUNK_OCTETS
+        if max_octets is not None:
+            receive_octets = min(
+                receive_octets, max_octets - len(receive_buffer)
+            )
+        chunk = sock.recv(receive_octets)
         if not chunk:
             raise ConnectionError("connection closed before complete response line")
         receive_buffer.extend(chunk)

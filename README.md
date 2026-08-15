@@ -57,7 +57,10 @@ with connect("news.example", timeout=10) as client:
         last = min(selected.high, first + 9)
         response, records = client.overview((first, last), overview_format)
         if records:
-            response, identity, content = client.article(records[0].article_number)
+            response, identity, content = client.article(
+                records[0].article_number,
+                max_line_octets=5 * 1024 * 1024,
+            )
             if content is not None:
                 with content:
                     article_bytes = b"".join(content)
@@ -78,39 +81,54 @@ It does not predict an undetected remote disconnect.
 ## Public API
 
 Applications should import from `nntp`. `connect()` returns the central
-`Connection`; `StatusResponse` and `ResponseClass` expose server outcomes.
+`Connection`; `connect_tls()` opens implicit TLS on port 563 by default before
+reading the same validated greeting. `StatusResponse` and `ResponseClass`
+expose server outcomes.
 `ActiveGroup`, `GroupSelection`, `OverviewFormat`, `OverviewRecord`, and
-`ArticleIdentity` are immutable command results. `ArticleContent` is the
-one-shot line iterator returned by article commands. `GreetingRejected`
-reports a valid server refusal during connection setup, while `ProtocolError`
-reports malformed protocol input. Underscore-prefixed modules and names are
-implementation details. `OverviewFormat` may also be constructed by callers;
-`Connection.overview()` validates its ASCII field grammar before sending a
-command.
+`ArticleIdentity` are immutable command results. `HeaderValue` is the immutable
+numeric row/value result for `HDR` and numeric/current `XHDR` requests.
+`ArticleContent` is the one-shot line iterator returned by article commands.
+`GreetingRejected` reports a valid server refusal during connection setup,
+while `ProtocolError` reports malformed protocol input. Underscore-prefixed
+modules and names are implementation details. `OverviewFormat` may also be
+constructed by callers; `Connection.overview()` and `Connection.xover()`
+validate its ASCII field grammar before sending a command.
 
 ## Supported operations
 
 - greeting validation, orderly `QUIT`, deterministic close, and context-manager
   ownership;
 - `CAPABILITIES`, `LIST ACTIVE`, `GROUP`, `LIST OVERVIEW.FMT`, and `OVER`;
+- standardized `HDR`, plus explicit `XHDR` and `XOVER` compatibility methods;
 - `STAT`, `HEAD`, `BODY`, `ARTICLE`, `NEXT`, and `LAST`;
-- verified `STARTTLS` and `AUTHINFO USER` / `AUTHINFO PASS`; and
+- verified implicit TLS, `STARTTLS`, and `AUTHINFO USER` / `AUTHINFO PASS`; and
 - `POST` for caller-formed canonical CRLF-delimited article bytes.
 
-`STARTTLS` uses system trust, certificate verification, and hostname
-verification by default. Authentication refuses to send credentials over
-plaintext unless the caller explicitly passes `allow_insecure=True`.
+`connect_tls()` and `STARTTLS` use system trust, certificate verification,
+hostname verification, and SNI by default. Authentication refuses to send
+credentials over plaintext unless the caller explicitly passes
+`allow_insecure=True`.
 `authenticate()` accepts exact `bytes` credentials or UTF-8 `str` values; its
 password is optional for servers that authenticate from `AUTHINFO USER` alone.
 Capabilities must be queried again after STARTTLS or successful authentication.
 `quit()` requests an orderly protocol shutdown and always closes the connection.
 `close()` and context-manager exit perform local cleanup only and send no command.
+`ARTICLE`, `HEAD`, and `BODY` optionally accept `max_line_octets`, measured on
+each dot-unstuffed logical line without CRLF. `None` keeps the RFC's unbounded
+line behavior; callers can combine a finite line bound with incremental total
+byte and line-count policy while consuming `ArticleContent`.
+
+For servers without `OVER`, callers may explicitly retry with `xover()`; no
+automatic fallback occurs. `hdr()` supports current, numeric, range, and
+Message-ID targets. The legacy `xhdr()` compatibility method is intentionally
+limited to header fields and current or numeric/range targets, which keeps its
+result keyed by article number.
 
 ## Deliberate non-goals
 
-There is no async API, `nntplib` compatibility layer, implicit TLS API, SASL,
-automatic reconnect, article/MIME decoding, threading, subscription or unread
-state, persistence, posting queue, server implementation, or feed protocol.
+There is no async API, `nntplib` compatibility layer, SASL, automatic reconnect,
+article/MIME decoding, threading, subscription or unread state, persistence,
+posting queue, server implementation, or feed protocol.
 
 ## Development checks
 

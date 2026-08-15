@@ -10,12 +10,14 @@ from nntp import (
     Connection,
     GreetingRejected,
     GroupSelection,
+    HeaderValue,
     OverviewFormat,
     OverviewRecord,
     ProtocolError,
     ResponseClass,
     StatusResponse,
     connect,
+    connect_tls,
 )
 from tests._socket_helpers import assert_received, make_socket_pair
 
@@ -28,12 +30,14 @@ def test_package_root_defines_the_supported_api() -> None:
         "Connection",
         "GreetingRejected",
         "GroupSelection",
+        "HeaderValue",
         "OverviewFormat",
         "OverviewRecord",
         "ProtocolError",
         "ResponseClass",
         "StatusResponse",
         "connect",
+        "connect_tls",
     )
     assert not hasattr(nntp, "parse_status_line")
     assert not hasattr(Connection, "command")
@@ -46,12 +50,14 @@ def test_package_root_defines_the_supported_api() -> None:
     assert ArticleIdentity is nntp.ArticleIdentity
     assert GreetingRejected is nntp.GreetingRejected
     assert GroupSelection is nntp.GroupSelection
+    assert HeaderValue is nntp.HeaderValue
     assert OverviewFormat is nntp.OverviewFormat
     assert OverviewRecord is nntp.OverviewRecord
     assert ProtocolError is nntp.ProtocolError
     assert ResponseClass is nntp.ResponseClass
     assert StatusResponse is nntp.StatusResponse
     assert connect is nntp.connect
+    assert connect_tls is nntp.connect_tls
 
 
 def test_public_reader_workflow_uses_only_package_root_api(

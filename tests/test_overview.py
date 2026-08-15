@@ -704,3 +704,183 @@ def test_overview_multiline_framing_failure_invalidates_connection_and_state(
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.overview(1, OVERVIEW_FORMAT)
     assert_received(server, b"GROUP example.group\r\nOVER 1\r\n")
+
+
+def test_xover_compatibility_reuses_overview_result_model_without_fallback(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"224 legacy overview follows\r\n"
+        b"42\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, records = connection.xover(42, OVERVIEW_FORMAT)
+
+    assert response == StatusResponse(224, b"legacy overview follows")
+    assert records == (
+        OverviewRecord(
+            article_number=42,
+            subject=b"Subject",
+            from_=b"From",
+            date=b"Date",
+            message_id=b"<id@example>",
+            references=b"",
+            byte_count=10,
+            line_count=1,
+            additional=(),
+        ),
+    )
+    assert_received(server, b"GROUP example.group\r\nXOVER 42\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize("status", [420, 500, 501, 502])
+def test_xover_rejection_preserves_details_state_and_connection(
+    socket_pair: tuple[socket.socket, socket.socket], status: int
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"223 42 <id@example>\r\n"
+        + f"{status} XOVER unavailable with details\r\n".encode()
+        + b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(42)
+    selection = connection.selected_group
+    current = connection.current_article
+
+    response, records = connection.xover((42, 43), OVERVIEW_FORMAT)
+
+    assert response == StatusResponse(status, b"XOVER unavailable with details")
+    assert records == ()
+    assert connection.selected_group == selection
+    assert connection.current_article == current
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_xover_412_clears_stale_selection_but_keeps_connection_usable(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"412 no group selected\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, records = connection.xover(42, OVERVIEW_FORMAT)
+
+    assert response == StatusResponse(412, b"no group selected")
+    assert records == ()
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert connection._command("DATE").code == 111
+    assert client.fileno() != -1
+    connection.close()
+
+
+def test_xover_malformed_record_drains_block_before_reporting_error(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"224 legacy overview follows\r\n"
+        b"42\tincomplete\r\n"
+        b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="missing mandatory fields"):
+        connection.xover(42, OVERVIEW_FORMAT)
+
+    assert connection._command("DATE").code == 111
+    assert connection.selected_group is not None
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nXOVER 42\r\nDATE\r\n")
+    connection.close()
+
+
+def test_xover_rejects_unexpected_nonfailure_status_and_closes(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"225 unexpected header response\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match="unexpected XOVER response status 225"):
+        connection.xover(42, OVERVIEW_FORMAT)
+
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+def test_xover_premature_eof_invalidates_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"224 legacy overview follows\r\n"
+        b"42\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n"
+    )
+    server.shutdown(socket.SHUT_WR)
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ConnectionError, match="closed before complete response line"):
+        connection.xover(42, OVERVIEW_FORMAT)
+
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert client.fileno() == -1
+
+
+def test_overview_rejection_does_not_silently_send_xover_fallback(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 42 42 example.group\r\n"
+        b"500 OVER unsupported\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, records = connection.overview(42, OVERVIEW_FORMAT)
+
+    assert response == StatusResponse(500, b"OVER unsupported")
+    assert records == ()
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nOVER 42\r\nDATE\r\n")
+    connection.close()

@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import ArticleContent, ArticleIdentity, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received
+from tests._socket_helpers import assert_received, use_scripted_socket
 
 
 def test_stat_current_article_returns_identity_and_confirms_current_state(
@@ -282,6 +282,131 @@ def test_article_content_streams_large_body_without_accumulating_it(
     server.sendall(b".\r\n")
     with pytest.raises(StopIteration):
         next(content)
+    connection.close()
+
+
+def test_article_line_limit_accepts_exact_logical_size_and_dot_unstuffs(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"222 7 <article.7@example> body follows\r\n"
+        b"12345\r\n"
+        b"..1234\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, _identity, content = connection.body(7, max_line_octets=5)
+
+    assert content is not None
+    assert tuple(content) == (b"12345\r\n", b".1234\r\n")
+    assert connection.closed is False
+    connection.close()
+
+
+def test_zero_article_line_limit_still_accepts_empty_line_and_terminator(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"222 7 <article.7@example> body follows\r\n"
+        b"\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    _response, _identity, content = connection.body(7, max_line_octets=0)
+
+    assert content is not None
+    assert tuple(content) == (b"\r\n",)
+    assert connection.closed is False
+    connection.close()
+
+
+def test_oversized_article_line_invalidates_stream_connection_and_state(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"220 7 <article.7@example> article follows\r\n"
+        b"123456\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    _response, _identity, content = connection.article(7, max_line_octets=5)
+    assert content is not None
+
+    with pytest.raises(ProtocolError, match="line exceeds 5 octets"):
+        next(content)
+
+    assert connection.closed is True
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    assert client.fileno() == -1
+    with pytest.raises(ConnectionError, match="stream is closed"):
+        next(content)
+
+
+def test_unterminated_article_line_stops_receiving_at_configured_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"211 1 7 7 example.group\r\n",
+        b"222 7 <article.7@example> body follows\r\n",
+        b"x" * 1_000_000,
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    _response, _identity, content = connection.body(7, max_line_octets=16)
+    assert content is not None
+
+    with pytest.raises(ProtocolError, match="line exceeds 16 octets"):
+        next(content)
+
+    # The wire allowance is 16 logical octets, one possible dot-stuffing
+    # octet, and CRLF. The remaining peer payload is never materialized.
+    assert scripted.recv_sizes[-1] == 19
+    assert len(scripted._chunks[-1]) == 1_000_000 - 19
+    assert scripted.closed is True
+    assert connection.closed is True
+
+
+@pytest.mark.parametrize("method_name", ["article", "head", "body"])
+@pytest.mark.parametrize("limit", [-1, True, 1.5])
+def test_article_commands_reject_invalid_line_limit_before_writing(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    limit: object,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    method = getattr(connection, method_name)
+
+    with pytest.raises((TypeError, ValueError), match="max_line_octets"):
+        method(7, max_line_octets=limit)
+
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
 
 
