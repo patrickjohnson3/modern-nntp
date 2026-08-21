@@ -84,7 +84,8 @@ parsed as it arrives. Header-derived values remain bytes. The narrowly scoped
 legacy `XHDR` method uses the same result model for numeric ranges and the
 current article; its Message-ID form is omitted because that obsolete form
 changes the row identifier from an article number to a Message-ID and is not
-needed by the current integration.
+needed by the current integration. Its successful result may be empty because
+RFC 2980 documents two deployed no-match encodings for the extension.
 
 Article retrieval is that first streaming use case. `ARTICLE`, `HEAD`, and
 `BODY` return a synchronous, one-shot iterator of dot-unstuffed lines with

@@ -656,6 +656,7 @@ class Connection:
 
         values: list[HeaderValue] = []
         seen_numbers: set[int] = set()
+        legacy_no_match = False
         parse_error: ProtocolError | None = None
         try:
             # RFC 3977 section 8.5 returns one value per existing article.
@@ -665,6 +666,19 @@ class Connection:
                 if parse_error is not None:
                     continue
                 try:
+                    # RFC 2980 section 2.6 documents this legacy XHDR no-match
+                    # marker as an alternative to an immediately empty block.
+                    if keyword == "XHDR" and line == b"(none)":
+                        if values or legacy_no_match:
+                            raise ProtocolError(
+                                "XHDR no-match marker must be the only response line"
+                            )
+                        legacy_no_match = True
+                        continue
+                    if legacy_no_match:
+                        raise ProtocolError(
+                            "XHDR no-match marker must be the only response line"
+                        )
                     value = _parse_header_value(
                         line,
                         allow_zero=requested_message_id is not None,
@@ -703,6 +717,10 @@ class Connection:
         if parse_error is not None:
             raise parse_error
         if not values:
+            # RFC 2980 section 2.6 also records deployed XHDR servers that
+            # return 221 followed immediately by the multiline terminator.
+            if keyword == "XHDR":
+                return response, ()
             raise ProtocolError(f"successful {keyword} response contains no values")
         if not isinstance(target, tuple) and len(values) != 1:
             raise ProtocolError(

@@ -96,3 +96,13 @@ null-field convention applies to legacy `XOVER` under RFC 2980 Section 2.8.
 `OverviewRecord.byte_count` and `line_count` are integers when the corresponding
 metadata is present and `None` when its mandatory field has no value. A reported
 zero remains the integer zero.
+
+## Legacy XHDR compatibility
+
+`Connection.xhdr()` is an explicit interoperability operation based on RFC
+2980 Section 2.6; standardized `HDR` remains the primary operation. In addition
+to numeric header rows, XHDR accepts the two documented no-match forms: a 221
+response followed immediately by the multiline terminator, or a sole exact
+`(none)` line followed by the terminator. Both return an empty value tuple.
+The marker is not accepted for `HDR`, mixed with numeric rows, repeated, or
+matched case-insensitively.

@@ -124,7 +124,8 @@ For servers without `OVER`, callers may explicitly retry with `xover()`; no
 automatic fallback occurs. `hdr()` supports current, numeric, range, and
 Message-ID targets. The legacy `xhdr()` compatibility method is intentionally
 limited to header fields and current or numeric/range targets, which keeps its
-result keyed by article number.
+result keyed by article number. Its successful value tuple is empty when a
+legacy server uses either RFC 2980 no-match response form.
 
 ## Deliberate non-goals
 

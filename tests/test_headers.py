@@ -315,6 +315,86 @@ def test_xhdr_compatibility_parses_numeric_range_independently_from_hdr(
     connection.close()
 
 
+@pytest.mark.parametrize("body", [b"", b"(none)\r\n"])
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ((20, 21), b"XHDR Newsgroups 20-21\r\n"),
+        (20, b"XHDR Newsgroups 20\r\n"),
+        (None, b"XHDR Newsgroups\r\n"),
+    ],
+)
+def test_xhdr_accepts_documented_legacy_no_match_responses(
+    socket_pair: tuple[socket.socket, socket.socket],
+    body: bytes,
+    target: int | tuple[int, int | None] | None,
+    command: bytes,
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"221 no matching headers\r\n" + body + b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    selection = connection.selected_group
+
+    response, values = connection.xhdr("Newsgroups", target)
+
+    assert response == StatusResponse(221, b"no matching headers")
+    assert values == ()
+    assert connection.selected_group == selection
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\n" + command + b"DATE\r\n")
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"(NONE)\r\n", "invalid syntax"),
+        (b"(none) extra\r\n", "invalid syntax"),
+        (
+            b"(none)\r\n20 value\r\n",
+            "no-match marker must be the only response line",
+        ),
+        (
+            b"20 value\r\n(none)\r\n",
+            "no-match marker must be the only response line",
+        ),
+        (
+            b"(none)\r\n(none)\r\n",
+            "no-match marker must be the only response line",
+        ),
+    ],
+)
+def test_xhdr_rejects_malformed_no_match_marker_after_draining_block(
+    socket_pair: tuple[socket.socket, socket.socket], body: bytes, message: str
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 20 20 example.group\r\n"
+        b"221 legacy headers follow\r\n" + body + b".\r\n"
+        b"111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    with pytest.raises(ProtocolError, match=message):
+        connection.xhdr("Newsgroups", (20, 21))
+
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\nDATE\r\n")
+    connection.close()
+
+
 @pytest.mark.parametrize("status", [420, 500, 501, 502])
 def test_xhdr_range_rejection_preserves_details_and_connection(
     socket_pair: tuple[socket.socket, socket.socket], status: int
