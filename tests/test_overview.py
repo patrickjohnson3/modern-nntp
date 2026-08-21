@@ -429,6 +429,40 @@ def test_overview_pads_omitted_trailing_additional_fields(
     connection.close()
 
 
+@pytest.mark.parametrize(
+    ("method_name", "command"),
+    [("overview", b"OVER 1-3\r\n"), ("xover", b"XOVER 1-3\r\n")],
+)
+def test_overview_accepts_empty_mandatory_metadata_without_conflating_zero(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    command: bytes,
+) -> None:
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 1 3 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"1\tSubject\tFrom\tDate\t<one@example>\t\t\t\r\n"
+        b"2\tSubject\tFrom\tDate\t<two@example>\t\t123\t\r\n"
+        b"3\tSubject\tFrom\tDate\t<three@example>\t\t\t0\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    method = getattr(connection, method_name)
+    _response, records = method((1, 3), OVERVIEW_FORMAT)
+
+    assert [(record.byte_count, record.line_count) for record in records] == [
+        (None, None),
+        (123, None),
+        (None, 0),
+    ]
+    assert_received(server, b"GROUP example.group\r\n" + command)
+    connection.close()
+
+
 def test_overview_preserves_legacy_encoded_and_legal_control_octets(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:

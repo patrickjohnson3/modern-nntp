@@ -74,8 +74,8 @@ class OverviewRecord:
     date: bytes
     message_id: bytes
     references: bytes
-    byte_count: int
-    line_count: int
+    byte_count: int | None
+    line_count: int | None
     additional: tuple[tuple[str, bytes], ...]
 
 
@@ -1340,8 +1340,8 @@ def _parse_overview_record(
     line: bytes, overview_format: OverviewFormat
 ) -> OverviewRecord:
     # RFC 3977 section 8.3 and verified erratum 1932 require all seven
-    # mandatory values. Only trailing advertised additional values may be
-    # omitted from the wire representation.
+    # mandatory fields. Their contents may be empty; only trailing advertised
+    # additional fields may be omitted from the wire representation.
     expected_values = len(overview_format.fields) + 1
     values = line.split(b"\t", expected_values)
     if len(values) < 8:
@@ -1488,8 +1488,12 @@ def _parse_overview_article_number(value: bytes) -> int:
     return number
 
 
-def _parse_overview_count(value: bytes, name: bytes) -> int:
-    if not value or not all(0x30 <= octet <= 0x39 for octet in value):
+def _parse_overview_count(value: bytes, name: bytes) -> int | None:
+    # RFC 3977 section 8.3.2 requires an empty field when the corresponding
+    # metadata item is absent or unavailable in the overview database.
+    if not value:
+        return None
+    if not all(0x30 <= octet <= 0x39 for octet in value):
         raise ProtocolError(f"overview {name.decode()} value is not a decimal integer")
     try:
         return int(value)

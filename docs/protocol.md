@@ -86,3 +86,13 @@ the argument-free command. Every `quit()` outcome closes the local connection;
 unexpected non-failure responses raise `ProtocolError`. In contrast, `close()`
 and context-manager exit only release the local transport and never send
 protocol bytes.
+
+## Overview data
+
+RFC 3977 Section 8.3.2 and verified erratum
+[1932](https://www.rfc-editor.org/errata/eid1932) require the first eight
+`OVER` fields to be present, but the content of a field may be empty. The same
+null-field convention applies to legacy `XOVER` under RFC 2980 Section 2.8.
+`OverviewRecord.byte_count` and `line_count` are integers when the corresponding
+metadata is present and `None` when its mandatory field has no value. A reported
+zero remains the integer zero.

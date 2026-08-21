@@ -71,7 +71,9 @@ is sent. Overview records are accumulated eagerly into an immutable tuple, but
 each logical multiline line is parsed as it arrives so the complete raw block
 is not also retained. Memory use remains proportional to the requested records
 plus the longest wire line; callers should use bounded ranges when response
-size matters. Overview itself does not expose a stream because its
+size matters. Mandatory byte and line metadata are integers when present and
+`None` when the server supplies the required field position without a value.
+Overview itself does not expose a stream because its
 bounded-range use and immutable record result do not require one.
 
 The legacy `XOVER` interoperability method deliberately shares the overview

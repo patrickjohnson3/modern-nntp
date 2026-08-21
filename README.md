@@ -87,6 +87,8 @@ expose server outcomes.
 `ActiveGroup`, `GroupSelection`, `OverviewFormat`, `OverviewRecord`, and
 `ArticleIdentity` are immutable command results. `HeaderValue` is the immutable
 numeric row/value result for `HDR` and numeric/current `XHDR` requests.
+`OverviewRecord` exposes byte and line metadata as integers when available and
+as `None` when the server returns a mandatory field without a value.
 `ArticleContent` is the one-shot line iterator returned by article commands.
 `GreetingRejected` reports a valid server refusal during connection setup,
 while `ProtocolError` reports malformed protocol input. Underscore-prefixed
