@@ -337,8 +337,10 @@ def test_read_multiline_preserves_empty_data_line(
 @pytest.mark.parametrize(
     ("wire_body", "expected"),
     [
+        (b"..\r\n.\r\n", b".\r\n"),
         (b"..leading\r\n.\r\n", b".leading\r\n"),
         (b"....leading\r\n.\r\n", b"...leading\r\n"),
+        (b"..\r\n...\r\n....\r\n.\r\n", b".\r\n..\r\n...\r\n"),
     ],
 )
 def test_read_multiline_removes_exactly_one_leading_period(
@@ -349,6 +351,15 @@ def test_read_multiline_removes_exactly_one_leading_period(
     connection = begin_multiline(socket_pair, wire_body)
 
     assert connection._read_multiline() == expected
+    connection.close()
+
+
+def test_read_multiline_preserves_periods_away_from_line_start(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    connection = begin_multiline(socket_pair, b"middle.period\r\nend.\r\n.\r\n")
+
+    assert connection._read_multiline() == b"middle.period\r\nend.\r\n"
     connection.close()
 
 
