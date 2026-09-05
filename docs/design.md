@@ -58,7 +58,8 @@ because their text encoding is not reliably determined at this boundary.
 `LIST ACTIVE` returns an eager immutable tuple because applications need the
 parsed group catalog, but each logical multiline line is parsed as it arrives;
 the complete raw response is not retained. Memory use remains proportional to
-the final `ActiveGroup` values plus the receive buffer and longest wire line.
+the final `ActiveGroup` values plus the bounded receive buffer and wire line,
+subject to the connection's aggregate multiline-response limits.
 After a semantic entry error, framing is drained through the terminator before
 the error is reported so the connection remains synchronized.
 
@@ -70,11 +71,12 @@ same grammar used for format discovery validates it before any `OVER` command
 is sent. Overview records are accumulated eagerly into an immutable tuple, but
 each logical multiline line is parsed as it arrives so the complete raw block
 is not also retained. Memory use remains proportional to the requested records
-plus the longest wire line; callers should use bounded ranges when response
-size matters. Mandatory byte and line metadata are integers when present and
-`None` when the server supplies the required field position without a value.
-Overview itself does not expose a stream because its
-bounded-range use and immutable record result do not require one.
+plus the bounded receive buffer and wire line, subject to the same aggregate
+limits; callers should still use bounded ranges when response size matters.
+Mandatory byte and line metadata are integers when present and `None` when the
+server supplies the required field position without a value. Overview itself
+does not expose a stream because its bounded-range use and immutable record
+result do not require one.
 
 The legacy `XOVER` interoperability method deliberately shares the overview
 parsing and result path, but callers must choose it explicitly; a rejected
@@ -101,12 +103,29 @@ receiving a line, before an arbitrarily large logical line is materialized.
 
 Each connection owns a receive buffer and reads the socket in fixed-size
 chunks. A line read consumes through one CRLF and retains later octets for the
-next protocol line. RFC 3977 imposes no generic maximum on multiline data
-lines, so unbounded multiline operations can grow to the size of the longest
-unterminated data line. Article callers that need a resource policy can opt
-into a per-logical-line bound without imposing a non-standard global limit on
-other users. Crossing that bound is a fatal framing failure; closing or
-invalidating the connection discards all buffered octets.
+next protocol line. RFC 3977 imposes no generic maximum on multiline data lines
+or blocks, so materializing commands use library safety policy rather than a
+protocol limit. By default, one eager response can contain at most 100,000
+logical data lines and 67,108,864 logical octets. `connect()` and
+`connect_tls()` accept `max_response_lines` and `max_response_octets` to lower,
+raise, or explicitly disable either connection-level limit. Logical octets are
+counted after dot-unstuffing, include each line's CRLF, and exclude the initial
+status line, stuffing octet, and terminating dot line.
+
+The shared multiline iterator constrains each socket read to the remaining
+octet budget, with only the small allowance needed to distinguish dot-stuffing
+and the terminator. It also restricts the next read to the terminator size once
+the line limit is reached. A response therefore cannot first materialize an
+arbitrarily large logical line and only then be rejected. Crossing either limit
+raises `ResponseLimitError` without returning a partial result and closes the
+connection because the unread block leaves protocol framing unsynchronized.
+
+Article retrieval uses the same framing iterator without these aggregate
+limits because `ArticleContent` never accumulates the complete response.
+Article callers that need resource policy can set the per-logical-line
+`max_line_octets` bound and enforce aggregate byte or line policy while
+consuming the stream. Crossing the line bound is fatal; closing or invalidating
+the connection discards all buffered octets.
 
 Posting accepts one complete immutable `bytes` value in canonical NNTP article
 form. This deliberately keeps article composition and semantic validation out

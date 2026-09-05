@@ -11,6 +11,7 @@ from ._connection import (
     OverviewFormat,
     OverviewRecord,
     ProtocolError,
+    ResponseLimitError,
     connect,
     connect_tls,
 )
@@ -28,6 +29,7 @@ __all__ = (
     "OverviewRecord",
     "ProtocolError",
     "ResponseClass",
+    "ResponseLimitError",
     "StatusResponse",
     "connect",
     "connect_tls",

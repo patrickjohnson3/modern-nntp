@@ -91,10 +91,14 @@ numeric row/value result for `HDR` and numeric/current `XHDR` requests.
 as `None` when the server returns a mandatory field without a value.
 `ArticleContent` is the one-shot line iterator returned by article commands.
 `GreetingRejected` reports a valid server refusal during connection setup,
-while `ProtocolError` reports malformed protocol input. Underscore-prefixed
+while `ProtocolError` reports an unusable protocol response.
+`ResponseLimitError`, a `ProtocolError` subclass, reports that an eager
+multiline response crossed a configured aggregate safety limit; its
+`limit_name` and `limit` attributes identify that limit. Underscore-prefixed
 modules and names are implementation details. `OverviewFormat` may also be
-constructed by callers; `Connection.overview()` and `Connection.xover()`
-validate its ASCII field grammar before sending a command.
+constructed by callers;
+`Connection.overview()` and `Connection.xover()` validate its ASCII field
+grammar before sending a command.
 
 ## Supported operations
 
@@ -115,10 +119,21 @@ password is optional for servers that authenticate from `AUTHINFO USER` alone.
 Capabilities must be queried again after STARTTLS or successful authentication.
 `quit()` requests an orderly protocol shutdown and always closes the connection.
 `close()` and context-manager exit perform local cleanup only and send no command.
+`connect()` and `connect_tls()` limit eager multiline responses to 100,000
+logical data lines and 67,108,864 logical response octets by default. The limits
+cover `CAPABILITIES`, `LIST ACTIVE`, `LIST OVERVIEW.FMT`, `OVER`, `XOVER`, `HDR`,
+and `XHDR`. Octet accounting occurs after dot-unstuffing, includes each data
+line's CRLF, and excludes the initial status line, dot-stuffing octet, and final
+dot terminator. Exactly-at-limit responses succeed. Callers can supply smaller
+non-negative values or explicitly use `None` to disable either limit. Crossing
+a limit raises `ResponseLimitError`, returns no partial result, and closes the
+connection because its unread response cannot be safely reused.
 `ARTICLE`, `HEAD`, and `BODY` optionally accept `max_line_octets`, measured on
 each dot-unstuffed logical line without CRLF. `None` keeps the RFC's unbounded
-line behavior; callers can combine a finite line bound with incremental total
-byte and line-count policy while consuming `ArticleContent`.
+line behavior. The aggregate connection limits do not apply to `ArticleContent`,
+which the library never materializes as a complete response; callers can combine
+a finite line bound with incremental total byte and line-count policy while
+consuming it.
 
 For servers without `OVER`, callers may explicitly retry with `xover()`; no
 automatic fallback occurs. `hdr()` supports current, numeric, range, and

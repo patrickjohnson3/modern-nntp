@@ -64,6 +64,16 @@ line is doubled on the wire and must be removed when reading. Sending article
 data applies the inverse operation. The terminator and dot-stuffing rules must
 be handled at the byte boundary before article parsing or text decoding.
 
+RFC 3977 Section 3.1.1 deliberately specifies no generic multiline data-line
+length. That protocol freedom does not require a client to accumulate
+unlimited data. `modern-nntp` applies configurable connection-level aggregate
+limits to responses that its command APIs materialize: 100,000 logical data
+lines and 67,108,864 logical octets by default. Octets are counted after
+dot-unstuffing and include each data line's CRLF; the initial status line, extra
+stuffing octet, and terminating dot line are excluded. Limit enforcement occurs
+while receiving. Since stopping before the terminator loses synchronization, a
+limit violation raises `ResponseLimitError` and invalidates the connection.
+
 ## Session behavior
 
 The client should discover extensions with `CAPABILITIES` instead of assuming

@@ -23,10 +23,21 @@ _MAX_COMMAND_LINE_OCTETS = 512
 _MAX_COMMAND_ARGUMENTS_OCTETS = 497
 _MAX_ARTICLE_LINE_OCTETS = 998
 _MAX_ARTICLE_NUMBER = 2_147_483_647
+_DEFAULT_MAX_RESPONSE_LINES = 100_000
+_DEFAULT_MAX_RESPONSE_OCTETS = 64 * 1024 * 1024
 
 
 class ProtocolError(Exception):
-    """The server violated NNTP framing or response requirements."""
+    """The response is unusable under NNTP or configured safety requirements."""
+
+
+class ResponseLimitError(ProtocolError):
+    """A configured aggregate multiline-response limit was exceeded."""
+
+    def __init__(self, limit_name: str, limit: int) -> None:
+        super().__init__(f"multiline response exceeds configured {limit_name}={limit}")
+        self.limit_name = limit_name
+        self.limit = limit
 
 
 class GreetingRejected(Exception):
@@ -169,12 +180,24 @@ class Connection:
     """An established NNTP connection."""
 
     def __init__(
-        self, sock: socket.socket, greeting: StatusResponse, host: str
+        self,
+        sock: socket.socket,
+        greeting: StatusResponse,
+        host: str,
+        *,
+        max_response_lines: int | None = _DEFAULT_MAX_RESPONSE_LINES,
+        max_response_octets: int | None = _DEFAULT_MAX_RESPONSE_OCTETS,
     ) -> None:
         self._socket: socket.socket | None = sock
         self._receive_buffer = bytearray()
         self._article_content: ArticleContent | None = None
         self._host = host
+        self._max_response_lines = _validate_response_limit(
+            max_response_lines, "max_response_lines"
+        )
+        self._max_response_octets = _validate_response_limit(
+            max_response_octets, "max_response_octets"
+        )
         self._tls_active = False
         self._authenticated = False
         self._greeting = greeting
@@ -401,7 +424,7 @@ class Connection:
             # RFC 3977 sections 3.1.1 and 7.6.3 make each active-list entry
             # one logical multiline line. Drain through the terminator after
             # a semantic error so the framed connection remains synchronized.
-            for line in _iter_multiline_lines(sock, self._receive_buffer):
+            for line in self._iter_response_lines(sock):
                 if parse_error is not None:
                     continue
                 try:
@@ -579,7 +602,7 @@ class Connection:
             # line as it arrives so the raw block is not buffered as well as
             # the returned records. Framing is still consumed after a bad
             # record so a semantic error does not desynchronize the stream.
-            for line in _iter_multiline_lines(sock, self._receive_buffer):
+            for line in self._iter_response_lines(sock):
                 if parse_error is not None:
                     continue
                 try:
@@ -662,7 +685,7 @@ class Connection:
             # RFC 3977 section 8.5 returns one value per existing article.
             # Parse incrementally and drain after semantic errors so complete
             # framing remains reusable, matching other eager multiline APIs.
-            for line in _iter_multiline_lines(sock, self._receive_buffer):
+            for line in self._iter_response_lines(sock):
                 if parse_error is not None:
                     continue
                 try:
@@ -737,10 +760,23 @@ class Connection:
             raise RuntimeError("article content has not been fully consumed")
 
         try:
-            return _receive_multiline_body(sock, self._receive_buffer)
+            return _receive_multiline_body(
+                sock,
+                self._receive_buffer,
+                max_response_lines=self._max_response_lines,
+                max_response_octets=self._max_response_octets,
+            )
         except BaseException:
             self.close()
             raise
+
+    def _iter_response_lines(self, sock: socket.socket) -> Iterator[bytes]:
+        return _iter_multiline_lines(
+            sock,
+            self._receive_buffer,
+            max_response_lines=self._max_response_lines,
+            max_response_octets=self._max_response_octets,
+        )
 
     def quit(self) -> StatusResponse:
         """Request an orderly server shutdown and close the connection."""
@@ -988,12 +1024,29 @@ class Connection:
 
 
 def connect(
-    host: str, port: int = _DEFAULT_PORT, timeout: float | None = None
+    host: str,
+    port: int = _DEFAULT_PORT,
+    timeout: float | None = None,
+    *,
+    max_response_lines: int | None = _DEFAULT_MAX_RESPONSE_LINES,
+    max_response_octets: int | None = _DEFAULT_MAX_RESPONSE_OCTETS,
 ) -> Connection:
     """Open a blocking TCP connection and validate its initial greeting."""
+    max_response_lines = _validate_response_limit(
+        max_response_lines, "max_response_lines"
+    )
+    max_response_octets = _validate_response_limit(
+        max_response_octets, "max_response_octets"
+    )
     sock = socket.create_connection((host, port), timeout)
     try:
-        return _receive_greeting(sock, host, tls_active=False)
+        return _receive_greeting(
+            sock,
+            host,
+            tls_active=False,
+            max_response_lines=max_response_lines,
+            max_response_octets=max_response_octets,
+        )
     except BaseException:
         sock.close()
         raise
@@ -1004,10 +1057,19 @@ def connect_tls(
     port: int = _DEFAULT_TLS_PORT,
     timeout: float | None = None,
     context: ssl.SSLContext | None = None,
+    *,
+    max_response_lines: int | None = _DEFAULT_MAX_RESPONSE_LINES,
+    max_response_octets: int | None = _DEFAULT_MAX_RESPONSE_OCTETS,
 ) -> Connection:
     """Open an implicit-TLS NNTP connection and validate its greeting."""
     if context is not None and not isinstance(context, ssl.SSLContext):
         raise TypeError("context must be an ssl.SSLContext")
+    max_response_lines = _validate_response_limit(
+        max_response_lines, "max_response_lines"
+    )
+    max_response_octets = _validate_response_limit(
+        max_response_octets, "max_response_octets"
+    )
 
     tls_context = context if context is not None else ssl.create_default_context()
     sock = socket.create_connection((host, port), timeout)
@@ -1020,14 +1082,25 @@ def connect_tls(
         raise
 
     try:
-        return _receive_greeting(tls_sock, host, tls_active=True)
+        return _receive_greeting(
+            tls_sock,
+            host,
+            tls_active=True,
+            max_response_lines=max_response_lines,
+            max_response_octets=max_response_octets,
+        )
     except BaseException:
         tls_sock.close()
         raise
 
 
 def _receive_greeting(
-    sock: socket.socket, host: str, *, tls_active: bool
+    sock: socket.socket,
+    host: str,
+    *,
+    tls_active: bool,
+    max_response_lines: int | None,
+    max_response_octets: int | None,
 ) -> Connection:
     receive_buffer = bytearray()
     greeting = _receive_status_response(sock, receive_buffer)
@@ -1035,7 +1108,13 @@ def _receive_greeting(
     # RFC 3977 section 5.1 permits only these four greeting codes, including
     # after RFC 8143 implicit TLS negotiation has completed.
     if greeting.code in (200, 201):
-        connection = Connection(sock, greeting, host)
+        connection = Connection(
+            sock,
+            greeting,
+            host,
+            max_response_lines=max_response_lines,
+            max_response_octets=max_response_octets,
+        )
         connection._receive_buffer = receive_buffer
         connection._tls_active = tls_active
         return connection
@@ -1581,6 +1660,16 @@ def _validate_article_line_limit(value: int | None) -> int | None:
     return value
 
 
+def _validate_response_limit(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{name} must be int or None")
+    if value < 0:
+        raise ValueError(f"{name} must not be negative")
+    return value
+
+
 def _overview_target_contains(target: str, article_number: int) -> bool:
     first_octets, separator, last_octets = target.partition("-")
     first = int(first_octets)
@@ -1670,12 +1759,21 @@ def _receive_status_response(
 
 
 def _receive_multiline_body(
-    sock: socket.socket, receive_buffer: bytearray
+    sock: socket.socket,
+    receive_buffer: bytearray,
+    *,
+    max_response_lines: int | None = None,
+    max_response_octets: int | None = None,
 ) -> bytes:
     # RFC 3977 section 3.1.1 defines dot-stuffing and the exact terminator,
     # and explicitly places no generic length limit on multiline data lines.
     body = bytearray()
-    for content in _iter_multiline_lines(sock, receive_buffer):
+    for content in _iter_multiline_lines(
+        sock,
+        receive_buffer,
+        max_response_lines=max_response_lines,
+        max_response_octets=max_response_octets,
+    ):
         body.extend(content)
         body.extend(b"\r\n")
     return bytes(body)
@@ -1686,18 +1784,52 @@ def _iter_multiline_lines(
     receive_buffer: bytearray,
     *,
     max_line_octets: int | None = None,
+    max_response_lines: int | None = None,
+    max_response_octets: int | None = None,
 ) -> Iterator[bytes]:
+    response_lines = 0
+    response_octets = 0
     while True:
         # A bounded logical line can require one additional wire octet for
         # dot-stuffing, plus CRLF. Limiting the read at that boundary prevents
         # an unterminated peer line from growing the receive buffer without
         # bound. RFC 3977 section 3.1.1 otherwise defines no generic limit.
-        wire_limit = None if max_line_octets is None else max_line_octets + 3
+        read_limits: list[tuple[int, str]] = []
+        if max_response_lines is not None and response_lines >= max_response_lines:
+            # Three octets are enough to recognize the terminating dot line.
+            read_limits.append((3, "max_response_lines"))
+        if max_response_octets is not None:
+            remaining_octets = max_response_octets - response_octets
+            # A logical line includes CRLF and can require one extra wire
+            # octet for dot-stuffing. Preserve room for the three-octet
+            # terminator even when the logical response budget is exhausted.
+            read_limits.append((max(3, remaining_octets + 1), "max_response_octets"))
+        if max_line_octets is not None:
+            read_limits.append((max_line_octets + 3, "max_line_octets"))
+
+        read_limit = (
+            None if not read_limits else min(read_limits, key=lambda item: item[0])
+        )
         try:
-            line = _read_line(sock, receive_buffer, wire_limit)
+            line = _read_line(
+                sock,
+                receive_buffer,
+                None if read_limit is None else read_limit[0],
+            )
         except ProtocolError as exc:
-            if max_line_octets is None:
+            if read_limit is None:
                 raise
+            if read_limit[1] == "max_response_lines":
+                assert max_response_lines is not None
+                raise ResponseLimitError(
+                    "max_response_lines", max_response_lines
+                ) from exc
+            if read_limit[1] == "max_response_octets":
+                assert max_response_octets is not None
+                raise ResponseLimitError(
+                    "max_response_octets", max_response_octets
+                ) from exc
+            assert max_line_octets is not None
             raise ProtocolError(
                 f"multiline data line exceeds {max_line_octets} octets"
             ) from exc
@@ -1715,6 +1847,15 @@ def _iter_multiline_lines(
             raise ProtocolError(
                 f"multiline data line exceeds {max_line_octets} octets"
             )
+        if max_response_lines is not None and response_lines >= max_response_lines:
+            raise ResponseLimitError("max_response_lines", max_response_lines)
+        line_octets = len(content) + 2
+        if max_response_octets is not None and line_octets > (
+            max_response_octets - response_octets
+        ):
+            raise ResponseLimitError("max_response_octets", max_response_octets)
+        response_lines += 1
+        response_octets += line_octets
         yield content
 
 

@@ -15,6 +15,7 @@ from nntp import (
     OverviewRecord,
     ProtocolError,
     ResponseClass,
+    ResponseLimitError,
     StatusResponse,
     connect,
     connect_tls,
@@ -35,6 +36,7 @@ def test_package_root_defines_the_supported_api() -> None:
         "OverviewRecord",
         "ProtocolError",
         "ResponseClass",
+        "ResponseLimitError",
         "StatusResponse",
         "connect",
         "connect_tls",
@@ -55,6 +57,8 @@ def test_package_root_defines_the_supported_api() -> None:
     assert OverviewRecord is nntp.OverviewRecord
     assert ProtocolError is nntp.ProtocolError
     assert ResponseClass is nntp.ResponseClass
+    assert ResponseLimitError is nntp.ResponseLimitError
+    assert issubclass(ResponseLimitError, ProtocolError)
     assert StatusResponse is nntp.StatusResponse
     assert connect is nntp.connect
     assert connect_tls is nntp.connect_tls
