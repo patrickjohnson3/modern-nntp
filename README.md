@@ -91,7 +91,8 @@ numeric row/value result for `HDR` and numeric/current `XHDR` requests.
 as `None` when the server returns a mandatory field without a value.
 `ArticleContent` is the one-shot line iterator returned by article commands.
 `GreetingRejected` reports a valid server refusal during connection setup,
-while `ProtocolError` reports an unusable protocol response.
+`PostError` reports a POST exchange that ended without a usable final outcome,
+and `ProtocolError` reports an unusable protocol response.
 `ResponseLimitError`, a `ProtocolError` subclass, reports that an eager
 multiline response crossed a configured aggregate safety limit; its
 `limit_name` and `limit` attributes identify that limit. Underscore-prefixed
@@ -109,6 +110,15 @@ grammar before sending a command.
 - `STAT`, `HEAD`, `BODY`, `ARTICLE`, `NEXT`, and `LAST`;
 - verified implicit TLS, `STARTTLS`, and `AUTHINFO USER` / `AUTHINFO PASS`; and
 - `POST` for caller-formed canonical CRLF-delimited article bytes.
+
+`post()` returns protocol-valid server outcomes, including initial and final
+rejections. If transport or protocol execution fails instead, it raises
+`PostError` and preserves the underlying exception as its cause.
+`transmission_may_have_begun` is `False` only when `post()` knows that article
+data transmission did not start. It is conservatively `True` for failures from
+the first article-data write through final-response parsing. A true flag does
+not mean that the server accepted the article; it means only that non-delivery
+cannot be inferred from the exception.
 
 `connect_tls()` and `STARTTLS` use system trust, certificate verification,
 hostname verification, and SNI by default. Authentication refuses to send

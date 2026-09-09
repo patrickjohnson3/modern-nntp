@@ -132,9 +132,17 @@ form. This deliberately keeps article composition and semantic validation out
 of the connection while allowing every line and separator to be validated
 before the server is asked to enter the `POST` continuation state. Transmission
 walks that input incrementally and allocates no second fully framed article;
-the caller still bears the memory cost of holding the complete input. A future
-incremental input API would need a demonstrated ownership and failure model and
-is not implied by this method.
+the caller still bears the memory cost of holding the complete input.
+
+Valid initial and final POST statuses remain ordinary return values, including
+server rejections. An execution failure raises the single public `PostError`
+and chains the original transport or protocol exception. Its only additional
+fact is `transmission_may_have_begun`: false before article writing starts and
+conservatively true from the first article write through final-response
+parsing. The flag does not claim server acceptance. Both failure paths retain
+their existing connection invalidation, and the library adds no retry or
+delivery policy. A future incremental input API would need a demonstrated
+ownership and failure model and is not implied by this method.
 
 The connection records a current `ArticleIdentity` only after a successful
 numeric or implicit-current article command returns both its number and

@@ -97,6 +97,23 @@ unexpected non-failure responses raise `ProtocolError`. In contrast, `close()`
 and context-manager exit only release the local transport and never send
 protocol bytes.
 
+## POST failure boundary
+
+RFC 3977 Section 6.3.1 separates POST into an initial command exchange and the
+article transfer authorized by a `340` response. Protocol-valid initial and
+final responses, including rejection statuses, remain returned results. If the
+exchange instead fails during transport or response parsing, `PostError`
+reports whether article transmission may have begun. The flag is false for
+failures sending `POST` or obtaining a usable initial response, and true from
+the first attempted article-data write through receipt and parsing of the final
+response. The original exception is retained as the cause.
+
+A true `transmission_may_have_begun` value does not mean that the server
+accepted the article. In particular, RFC 3977 notes that a session can be
+interrupted after the server accepted an article but before its affirmative
+response reaches the client. The flag exposes only the transport boundary and
+does not add retry or delivery policy.
+
 ## Overview data
 
 RFC 3977 Section 8.3.2 and verified erratum

@@ -3,8 +3,65 @@ import socket
 import pytest
 
 import nntp._connection as connection_module
-from nntp import ProtocolError, StatusResponse, connect
+from nntp import PostError, ProtocolError, StatusResponse, connect
 from tests._socket_helpers import assert_received
+
+
+class FailingSendSocket:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        fail_on_send_call: int,
+        failure: Exception,
+        partial_octets: int = 0,
+    ) -> None:
+        self.sock = sock
+        self.fail_on_send_call = fail_on_send_call
+        self.failure = failure
+        self.partial_octets = partial_octets
+        self.send_calls = 0
+
+    def recv(self, size: int) -> bytes:
+        return self.sock.recv(size)
+
+    def sendall(self, data: bytes | memoryview) -> None:
+        self.send_calls += 1
+        octets = bytes(data)
+        if self.send_calls == self.fail_on_send_call:
+            if self.partial_octets:
+                self.sock.sendall(octets[: self.partial_octets])
+            raise self.failure
+        self.sock.sendall(octets)
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def use_failing_send_socket(
+    monkeypatch: pytest.MonkeyPatch,
+    client: socket.socket,
+    *,
+    fail_on_send_call: int,
+    failure: Exception,
+    partial_octets: int = 0,
+) -> FailingSendSocket:
+    failing_socket = FailingSendSocket(
+        client,
+        fail_on_send_call=fail_on_send_call,
+        failure=failure,
+        partial_octets=partial_octets,
+    )
+
+    def create_connection(
+        address: tuple[str, int], timeout: float | None = None
+    ) -> socket.socket:
+        assert address == ("news.example", 119)
+        assert timeout is None
+        return failing_socket  # type: ignore[return-value]
+
+    monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
+    return failing_socket
 
 
 def test_post_sends_exact_command_and_framed_article_bytes(
@@ -234,6 +291,30 @@ def test_post_requires_bytes_article(
     connection.close()
 
 
+def test_post_with_unconsumed_article_stream_remains_a_precondition_error(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 1 7 7 example.group\r\n"
+        b"222 7 <article@example> body follows\r\n"
+        b"unread\r\n"
+        b".\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    _response, _identity, content = connection.body(7)
+    assert content is not None
+
+    with pytest.raises(RuntimeError, match="article content has not been fully consumed"):
+        connection.post(b"Subject: not attempted\r\n\r\n")
+
+    assert client.fileno() != -1
+    assert_received(server, b"GROUP example.group\r\nBODY 7\r\n")
+    content.close()
+
+
 def test_generic_command_cannot_enter_post_continuation_state(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
@@ -249,7 +330,36 @@ def test_generic_command_cannot_enter_post_continuation_state(
     connection.close()
 
 
-def test_post_eof_while_waiting_for_initial_response_invalidates_connection(
+def test_post_initial_send_failure_reports_transmission_did_not_begin(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+    failure = OSError("synthetic POST command send failure")
+    failing_socket = use_failing_send_socket(
+        monkeypatch,
+        client,
+        fail_on_send_call=1,
+        failure=failure,
+    )
+    server.sendall(b"200 server ready\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(PostError) as caught:
+        connection.post(b"Subject: initial send\r\n\r\n")
+
+    assert caught.value.transmission_may_have_begun is False
+    assert caught.value.__cause__ is failure
+    assert failing_socket.send_calls == 1
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert server.recv(1) == b""
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.post(b"Subject: retry\r\n\r\n")
+    assert failing_socket.send_calls == 1
+
+
+def test_post_eof_while_waiting_for_initial_response_reports_no_transmission(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     client, server = socket_pair
@@ -257,16 +367,38 @@ def test_post_eof_while_waiting_for_initial_response_invalidates_connection(
     connection = connect("news.example")
     server.shutdown(socket.SHUT_WR)
 
-    with pytest.raises(ConnectionError, match="closed before complete response line"):
+    with pytest.raises(PostError) as caught:
         connection.post(b"Subject: initial EOF\r\n\r\n")
 
+    assert caught.value.transmission_may_have_begun is False
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    assert "closed before complete response line" in str(caught.value.__cause__)
     assert client.fileno() == -1
     assert_received(server, b"POST\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.post(b"Subject: retry\r\n\r\n")
 
 
-def test_post_eof_after_article_transmission_invalidates_connection(
+def test_post_malformed_initial_response_reports_no_transmission(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    server.sendall(b"200 server ready\r\n34A malformed\r\n")
+    connection = connect("news.example")
+
+    with pytest.raises(PostError) as caught:
+        connection.post(b"Subject: malformed initial\r\n\r\n")
+
+    assert caught.value.transmission_may_have_begun is False
+    assert isinstance(caught.value.__cause__, ProtocolError)
+    assert "invalid response line" in str(caught.value.__cause__)
+    assert isinstance(caught.value.__cause__.__cause__, ValueError)
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert_received(server, b"POST\r\n")
+
+
+def test_post_eof_after_article_transmission_reports_possible_transmission(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     client, server = socket_pair
@@ -275,37 +407,49 @@ def test_post_eof_after_article_transmission_invalidates_connection(
     server.shutdown(socket.SHUT_WR)
     article = b"Subject: final EOF\r\n\r\nbody\r\n"
 
-    with pytest.raises(ConnectionError, match="closed before complete response line"):
+    with pytest.raises(PostError) as caught:
         connection.post(article)
 
+    assert caught.value.transmission_may_have_begun is True
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    assert "closed before complete response line" in str(caught.value.__cause__)
     assert client.fileno() == -1
     assert_received(server, b"POST\r\n" + article + b".\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
 
 
-def test_post_malformed_final_response_invalidates_connection(
+def test_post_malformed_final_response_reports_possible_transmission(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     client, server = socket_pair
     server.sendall(b"200 server ready\r\n340 continue\r\n240 malformed LF\n")
     connection = connect("news.example")
 
-    with pytest.raises(ProtocolError, match="invalid response line"):
+    with pytest.raises(PostError) as caught:
         connection.post(b"Subject: malformed final\r\n\r\n")
 
+    assert caught.value.transmission_may_have_begun is True
+    assert isinstance(caught.value.__cause__, ProtocolError)
+    assert "invalid response line" in str(caught.value.__cause__)
+    assert isinstance(caught.value.__cause__.__cause__, ValueError)
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
 
 
 @pytest.mark.parametrize(
-    ("responses", "message"),
+    ("responses", "message", "transmission_may_have_begun"),
     [
-        (b"200 wrong initial success\r\n", "initial response status 200"),
+        (
+            b"200 wrong initial success\r\n",
+            "initial response status 200",
+            False,
+        ),
         (
             b"340 continue\r\n340 wrong final continuation\r\n",
             "final response status 340",
+            True,
         ),
     ],
 )
@@ -313,14 +457,18 @@ def test_post_unexpected_nonfailure_response_invalidates_connection(
     socket_pair: tuple[socket.socket, socket.socket],
     responses: bytes,
     message: str,
+    transmission_may_have_begun: bool,
 ) -> None:
     client, server = socket_pair
     server.sendall(b"200 server ready\r\n" + responses)
     connection = connect("news.example")
 
-    with pytest.raises(ProtocolError, match=message):
+    with pytest.raises(PostError) as caught:
         connection.post(b"Subject: wrong status\r\n\r\n")
 
+    assert caught.value.transmission_may_have_begun is transmission_may_have_begun
+    assert isinstance(caught.value.__cause__, ProtocolError)
+    assert message in str(caught.value.__cause__)
     assert client.fileno() == -1
 
 
@@ -329,43 +477,52 @@ def test_post_partial_article_send_failure_invalidates_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, server = socket_pair
-
-    class PartialSendSocket:
-        def __init__(self, sock: socket.socket) -> None:
-            self.sock = sock
-            self.send_calls = 0
-
-        def recv(self, size: int) -> bytes:
-            return self.sock.recv(size)
-
-        def sendall(self, data: bytes | memoryview) -> None:
-            self.send_calls += 1
-            octets = bytes(data)
-            if self.send_calls == 2:
-                self.sock.sendall(octets[:4])
-                raise OSError("synthetic partial article send failure")
-            self.sock.sendall(octets)
-
-        def close(self) -> None:
-            self.sock.close()
-
-    partial_socket = PartialSendSocket(client)
-
-    def create_connection(
-        address: tuple[str, int], timeout: float | None = None
-    ) -> socket.socket:
-        assert address == ("news.example", 119)
-        assert timeout is None
-        return partial_socket  # type: ignore[return-value]
-
-    monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
+    failure = OSError("synthetic partial article send failure")
+    failing_socket = use_failing_send_socket(
+        monkeypatch,
+        client,
+        fail_on_send_call=2,
+        failure=failure,
+        partial_octets=4,
+    )
     server.sendall(b"200 server ready\r\n340 send article\r\n")
     connection = connect("news.example")
 
-    with pytest.raises(OSError, match="partial article send failure"):
+    with pytest.raises(PostError) as caught:
         connection.post(b"Subject: partial\r\n\r\nbody\r\n")
 
+    assert caught.value.transmission_may_have_begun is True
+    assert caught.value.__cause__ is failure
+    assert failing_socket.send_calls == 2
     assert client.fileno() == -1
     assert_received(server, b"POST\r\nSubj")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
+
+
+def test_post_terminator_send_failure_reports_possible_transmission(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+    failure = OSError("synthetic terminator send failure")
+    failing_socket = use_failing_send_socket(
+        monkeypatch,
+        client,
+        fail_on_send_call=4,
+        failure=failure,
+        partial_octets=1,
+    )
+    server.sendall(b"200 server ready\r\n340 send article\r\n")
+    connection = connect("news.example")
+    article = b"Subject: terminator\r\n\r\n"
+
+    with pytest.raises(PostError) as caught:
+        connection.post(article)
+
+    assert caught.value.transmission_may_have_begun is True
+    assert caught.value.__cause__ is failure
+    assert failing_socket.send_calls == 4
+    assert connection.closed is True
+    assert client.fileno() == -1
+    assert_received(server, b"POST\r\n" + article + b".")

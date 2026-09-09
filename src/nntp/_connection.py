@@ -27,6 +27,22 @@ _DEFAULT_MAX_RESPONSE_LINES = 100_000
 _DEFAULT_MAX_RESPONSE_OCTETS = 64 * 1024 * 1024
 
 
+class PostError(Exception):
+    """POST failed without a complete server outcome.
+
+    ``transmission_may_have_begun`` is false only when no article data was
+    sent. A true value does not indicate whether the server accepted it.
+    """
+
+    def __init__(self, *, transmission_may_have_begun: bool) -> None:
+        if transmission_may_have_begun:
+            message = "POST failed after article transmission may have begun"
+        else:
+            message = "POST failed before article transmission began"
+        super().__init__(message)
+        self.transmission_may_have_begun = transmission_may_have_begun
+
+
 class ProtocolError(Exception):
     """The response is unusable under NNTP or configured safety requirements."""
 
@@ -246,20 +262,30 @@ class Connection:
     def post(
         self, article: bytes
     ) -> tuple[StatusResponse, StatusResponse | None]:
-        """Submit one already-formed, CRLF-delimited Netnews article."""
+        """Submit one already-formed, CRLF-delimited Netnews article.
+
+        Valid server outcomes are returned; execution failures raise
+        :class:`PostError` with the article-transmission boundary.
+        """
         if self._socket is None:
             raise ConnectionError("connection is closed")
         _validate_post_article(article)
 
         # RFC 3977 section 6.3.1: POST is a two-stage exchange, and article
         # data must not be sent unless the server explicitly requests it.
-        initial = self._send_command_line(b"POST\r\n")
-        if initial.code != 340:
-            if initial.classification.value not in (4, 5):
+        if self._article_content is not None:
+            raise RuntimeError("article content has not been fully consumed")
+        try:
+            initial = self._send_command_line(b"POST\r\n")
+            if initial.code != 340 and initial.classification.value not in (4, 5):
                 self.close()
                 raise ProtocolError(
                     f"unexpected POST initial response status {initial.code}"
                 )
+        except Exception as exc:
+            raise PostError(transmission_may_have_begun=False) from exc
+
+        if initial.code != 340:
             return initial, None
 
         sock = self._socket
@@ -268,19 +294,22 @@ class Connection:
         try:
             _send_post_article(sock, article)
             final = _receive_status_response(sock, self._receive_buffer)
-        except BaseException:
+            if final.code != 240 and final.classification.value not in (4, 5):
+                self.close()
+                raise ProtocolError(
+                    f"unexpected POST final response status {final.code}"
+                )
+        except Exception as exc:
             # Once any article octet may have been sent, only the final status
             # can re-establish framing. A failed exchange is not recoverable.
+            self.close()
+            raise PostError(transmission_may_have_begun=True) from exc
+        except BaseException:
             self.close()
             raise
 
         if final.code == 400:
             self.close()
-        elif final.code != 240 and final.classification.value not in (4, 5):
-            self.close()
-            raise ProtocolError(
-                f"unexpected POST final response status {final.code}"
-            )
         return initial, final
 
     def authenticate(

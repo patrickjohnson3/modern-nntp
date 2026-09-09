@@ -13,6 +13,7 @@ from nntp import (
     HeaderValue,
     OverviewFormat,
     OverviewRecord,
+    PostError,
     ProtocolError,
     ResponseClass,
     ResponseLimitError,
@@ -34,6 +35,7 @@ def test_package_root_defines_the_supported_api() -> None:
         "HeaderValue",
         "OverviewFormat",
         "OverviewRecord",
+        "PostError",
         "ProtocolError",
         "ResponseClass",
         "ResponseLimitError",
@@ -55,6 +57,7 @@ def test_package_root_defines_the_supported_api() -> None:
     assert HeaderValue is nntp.HeaderValue
     assert OverviewFormat is nntp.OverviewFormat
     assert OverviewRecord is nntp.OverviewRecord
+    assert PostError is nntp.PostError
     assert ProtocolError is nntp.ProtocolError
     assert ResponseClass is nntp.ResponseClass
     assert ResponseLimitError is nntp.ResponseLimitError
