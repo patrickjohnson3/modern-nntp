@@ -108,6 +108,52 @@ def test_hdr_current_article_uses_confirmed_group_current_state(
     assert_received_exact(server, b"GROUP example.group\r\nHDR :bytes\r\n")
 
 
+@pytest.mark.parametrize(
+    ("method_name", "success_code"), [("hdr", 225), ("xhdr", 221)]
+)
+@pytest.mark.parametrize("target", [10, None], ids=["single", "confirmed-current"])
+def test_header_success_for_wrong_article_drains_block_and_preserves_session(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    success_code: int,
+    target: int | None,
+) -> None:
+    # RFC 3977 section 8.5.2; legacy XHDR follows RFC 2980 section 2.6.
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 12 example.group\r\n"
+        b"223 10 <article.10@example>\r\n"
+        + f"{success_code} headers follow\r\n".encode()
+        + b"11 wrong article\r\n.\r\n"
+        b"223 10 <article.10@example>\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(10)
+    selection = connection.selected_group
+    current = connection.current_article
+
+    with pytest.raises(ProtocolError, match="article number is outside the request"):
+        getattr(connection, method_name)("Subject", target)
+
+    assert connection.selected_group == selection
+    assert connection.current_article == current
+    assert connection.closed is False
+    assert client.fileno() != -1
+    response, identity = connection.stat()
+    assert response.code == 223
+    assert identity == current
+    connection.close()
+    argument = b" 10" if target is not None else b""
+    assert_received_exact(
+        server,
+        b"GROUP example.group\r\nSTAT 10\r\n"
+        + method_name.upper().encode()
+        + b" Subject" + argument + b"\r\nSTAT\r\n",
+    )
+
+
 @pytest.mark.parametrize("status", [423, 500, 501, 503])
 def test_hdr_range_rejection_preserves_status_state_and_connection(
     socket_pair: tuple[socket.socket, socket.socket], status: int

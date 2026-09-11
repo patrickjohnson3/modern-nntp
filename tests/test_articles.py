@@ -106,6 +106,42 @@ def test_message_id_form_preserves_existing_current_article(
     connection.close()
 
 
+@pytest.mark.parametrize(
+    ("method_name", "success_code"),
+    [("article", 220), ("head", 221), ("body", 222), ("stat", 223)],
+)
+def test_article_message_id_success_for_wrong_article_invalidates_session(
+    monkeypatch: pytest.MonkeyPatch, method_name: str, success_code: int
+) -> None:
+    # RFC 3977 section 6.2: the success identity belongs to the requested article.
+    body = b"unread content\r\n.\r\n" if method_name != "stat" else b""
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"211 2 40 41 example.group\r\n",
+        b"223 40 <current@example>\r\n",
+        f"{success_code} 41 <other@example>\r\n".encode() + body,
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(40)
+
+    with pytest.raises(ProtocolError, match="message-id does not match the request"):
+        getattr(connection, method_name)("<wanted@example>")
+
+    assert connection.closed is True
+    assert scripted.closed is True
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.stat(40)
+    assert scripted.sent == (
+        b"GROUP example.group\r\nSTAT 40\r\n"
+        + method_name.upper().encode()
+        + b" <wanted@example>\r\n"
+    )
+
+
 def test_successful_group_selection_clears_a_confirmed_current_article(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
