@@ -1905,8 +1905,9 @@ def _read_line(
     receive_buffer: bytearray,
     max_octets: int | None = None,
 ) -> bytes:
+    search_start = 0
     while True:
-        newline = receive_buffer.find(b"\n")
+        newline = receive_buffer.find(b"\n", search_start)
         if newline >= 0:
             line_end = newline + 1
             if max_octets is not None and line_end > max_octets:
@@ -1923,6 +1924,9 @@ def _read_line(
             receive_octets = min(
                 receive_octets, max_octets - len(receive_buffer)
             )
+        # Previously scanned octets contain no LF. Search only new data so
+        # long multiline lines (RFC 3977 section 3.1.1) take linear work.
+        search_start = len(receive_buffer)
         chunk = sock.recv(receive_octets)
         if not chunk:
             raise ConnectionError("connection closed before complete response line")

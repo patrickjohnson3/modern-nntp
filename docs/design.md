@@ -114,7 +114,9 @@ receiving a line, before an arbitrarily large logical line is materialized.
 
 Each connection owns a receive buffer and reads the socket in fixed-size
 chunks. A line read consumes through one CRLF and retains later octets for the
-next protocol line. RFC 3977 imposes no generic maximum on multiline data lines
+next protocol line. After an incomplete line, delimiter searches examine only
+newly received octets so long lines require linear search work.
+RFC 3977 imposes no generic maximum on multiline data lines
 or blocks, so materializing commands use library safety policy rather than a
 protocol limit. By default, one eager response can contain at most 100,000
 logical data lines and 67,108,864 logical octets. `connect()` and

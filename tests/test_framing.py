@@ -391,6 +391,47 @@ def test_read_multiline_handles_partial_socket_reads(
     connection.close()
 
 
+def test_long_article_line_requires_only_linear_search_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountedBuffer(bytearray):
+        searched_octets = 0
+
+        def find(
+            self, sub: bytes, start: int = 0, end: int | None = None
+        ) -> int:
+            result = super().find(sub, start, end)
+            stop = len(self) if end is None else min(end, len(self))
+            if result >= 0:
+                stop = result + len(sub)
+            self.searched_octets += max(0, stop - start)
+            return result
+
+    # RFC 3977 section 3.1.1 permits long multiline lines. Count the search
+    # ranges to bound work without timing assumptions or prescribing offsets.
+    chunks = [b"x" * 8192] * 32
+    payload = b"".join(chunks)
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"222 0 <article@example> body follows\r\n",
+        *chunks,
+        b"\r",
+        b"\n..next\r\n.\r\n205 closing\r\n",
+    )
+    connection = connect("news.example")
+    receive_buffer = CountedBuffer(connection._receive_buffer)
+    connection._receive_buffer = receive_buffer
+
+    _response, _identity, content = connection.body("<article@example>")
+    assert content is not None
+    assert tuple(content) == (payload + b"\r\n", b".next\r\n")
+    assert connection.closed is False
+    assert connection.quit() == StatusResponse(205, b"closing")
+    assert scripted.sent == b"BODY <article@example>\r\nQUIT\r\n"
+    assert 0 < receive_buffer.searched_octets <= 2 * len(payload)
+
+
 def test_read_multiline_eof_discards_partial_receive_buffer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
