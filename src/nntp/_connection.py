@@ -1032,9 +1032,13 @@ class Connection:
             self._selected_group = None
             self._current_article = None
             self._current_article_valid = False
-        elif response.code == 420 or (response.code == 423 and target is None):
+        elif response.code == 420:
             self._current_article = None
             self._current_article_valid = False
+        elif response.code == 423 and target is None:
+            # The article disappeared, but the server retains its current
+            # number for NEXT/LAST (RFC 3977 section 6.2.1.2, held errata above).
+            self._current_article = None
 
     def _finish_article_content(self, content: ArticleContent) -> None:
         if self._article_content is content:

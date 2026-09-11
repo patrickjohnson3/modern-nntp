@@ -679,6 +679,65 @@ def test_article_current_failure_clears_identity_but_preserves_selected_group(
     connection.close()
 
 
+@pytest.mark.parametrize("article_method", ["article", "head", "body", "stat"])
+@pytest.mark.parametrize(("navigation", "number"), [("next", 30), ("last", 10)])
+@pytest.mark.parametrize("code", [420, 423])
+def test_navigation_after_current_article_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    article_method: str,
+    navigation: str,
+    number: int,
+    code: int,
+) -> None:
+    # RFC 3977 sections 6.1.3/6.1.4 navigate from the current number.
+    # Held errata 2004/2037 distinguish an expired article (423) from an
+    # invalid current number (420); unsuccessful retrieval leaves it unchanged.
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n"
+        b"211 3 10 30 example.group\r\n"
+        b"223 17 <article.17@example>\r\n"
+        + f"{code} current article is unavailable\r\n".encode()
+        + (
+            f"223 {number} <article.{number}@example>\r\n".encode()
+            if code == 423 else b""
+        )
+        + b"205 closing connection\r\n",
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(17)
+    selected_group = connection.selected_group
+
+    result = getattr(connection, article_method)()
+
+    assert result[0] == StatusResponse(code, b"current article is unavailable")
+    assert all(value is None for value in result[1:])
+    assert connection.current_article is None
+    assert connection.selected_group == selected_group
+    assert connection.closed is False
+    expected_wire = (
+        b"GROUP example.group\r\nSTAT 17\r\n"
+        + article_method.upper().encode() + b"\r\n"
+    )
+    if code == 423:
+        response, identity = getattr(connection, navigation)()
+        assert response == StatusResponse(
+            223, f"{number} <article.{number}@example>".encode()
+        )
+        assert identity == ArticleIdentity(number, f"<article.{number}@example>")
+        assert connection.current_article == identity
+        expected_wire += navigation.upper().encode() + b"\r\n"
+    else:
+        with pytest.raises(ValueError, match="no current article is selected"):
+            getattr(connection, navigation)()
+    assert connection.selected_group == selected_group
+    assert connection.closed is False
+    assert scripted.sent == expected_wire
+    assert connection.quit().code == 205
+    assert connection.closed is True
+
+
 def test_article_framing_failure_invalidates_connection_and_state(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:

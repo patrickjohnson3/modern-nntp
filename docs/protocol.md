@@ -97,6 +97,18 @@ unexpected non-failure responses raise `ProtocolError`. In contrast, `close()`
 and context-manager exit only release the local transport and never send
 protocol bytes.
 
+### Expired current articles
+
+RFC 3977 Section 6.2.1.2 requires unsuccessful article retrieval to leave the
+current article number unchanged. As an interoperability exception, the client
+accepts `423` for an implicit current-article request whose article has expired,
+as described by held errata [2004](https://www.rfc-editor.org/errata/eid2004)
+and [2037](https://www.rfc-editor.org/errata/eid2037). It clears the known article
+identity but preserves cursor validity so `NEXT` and `LAST` can find the next
+or previous existing article under Sections 6.1.3 and 6.1.4. In contrast, `420`
+confirms an invalid current article number and disables navigation until a new
+cursor is selected.
+
 ## POST failure boundary
 
 RFC 3977 Section 6.3.1 separates POST into an initial command exchange and the

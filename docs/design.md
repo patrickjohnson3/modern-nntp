@@ -157,6 +157,9 @@ returning its Message-ID. A successful navigation response replaces the local
 identity only after its complete `223` arguments have been validated. The
 server chooses the next or previous existing article; the client performs no
 article-number arithmetic.
+An implicit article retrieval rejected with `423` clears the known identity
+but preserves the navigation cursor: the article can disappear while its
+number remains current. A `420` response instead invalidates that cursor.
 
 The supported API is exported explicitly from the `nntp` package root. Public
 operations correspond to NNTP concepts rather than raw command or multiline
