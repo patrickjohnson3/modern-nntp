@@ -36,3 +36,14 @@ jobs:
       - name: Build distributions
         if: matrix.python-version == '3.14'
         run: python -m build
+      - name: Test source distribution against the built wheel
+        if: matrix.python-version == '3.14'
+        run: |
+          python -m pip install --force-reinstall --no-deps dist/*.whl
+          sdist_dir="$(mktemp -d)"
+          tar -xzf dist/*.tar.gz --directory "$sdist_dir" --strip-components=1
+          cd "$sdist_dir"
+          test -f AGENTS.md
+          test -f docs/design.md
+          test -f docs/protocol.md
+          python -I -m pytest
