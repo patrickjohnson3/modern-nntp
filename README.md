@@ -23,20 +23,19 @@ Python 3.10 or newer is required.
 
 ## Minimal usage
 
-```python
-from nntp import connect
+Use implicit TLS to encrypt the connection and verify the server's certificate
+and hostname before reading its greeting.
 
-with connect("news.example", timeout=10) as client:
+```python
+from nntp import connect_tls
+
+with connect_tls("news.example", timeout=10) as client:
     print(client.greeting.code, client.greeting.remainder)
     print(client.greeting_allows_posting)
 
     response, capabilities = client.capabilities()
-    if "STARTTLS" in capabilities:
-        response = client.starttls()  # system trust and hostname verification
-        if response.code == 382:
-            response, capabilities = client.capabilities()
 
-    # Authenticate only when the server requires it and TLS is active.
+    # Authenticate when the server requires it; TLS is already active.
     # Credentials may be exact bytes or strings encoded strictly as UTF-8:
     # if client.authenticate("username", "password").code == 281:
     #     response, capabilities = client.capabilities()
@@ -77,6 +76,30 @@ such as group names, capability tokens, and article Message-IDs are `str`.
 After catching an error, callers can inspect the read-only `Connection.closed`
 property to learn whether the client closed or invalidated the connection.
 It does not predict an undetected remote disconnect.
+
+### Upgrade an existing connection
+
+For servers using STARTTLS on port 119, upgrade the plaintext connection before
+reader operations. Attempt the upgrade even if STARTTLS was not advertised,
+as recommended by [RFC 8143 Section 3.4](https://www.rfc-editor.org/rfc/rfc8143.html#section-3.4).
+
+```python
+from nntp import connect
+
+with connect("news.example", timeout=10) as client:
+    response = client.starttls()  # system trust and hostname verification
+    if response.code != 382:
+        raise RuntimeError(f"STARTTLS rejected with status {response.code}")
+
+    response, capabilities = client.capabilities()
+    # Continue reader operations over TLS here.
+```
+
+If STARTTLS is unavailable, skipped, or rejected and you continue using an open
+connection, subsequent unauthenticated traffic remains in plaintext. This
+example stops on rejection. A failed TLS handshake or malformed response instead
+closes the connection. Authentication still requires TLS unless you explicitly
+pass `allow_insecure=True`.
 
 ## Public API
 
