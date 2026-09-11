@@ -1262,7 +1262,7 @@ def _validate_post_article(article: bytes) -> None:
         if lf < 0 or lf == start or article[lf - 1] != 0x0D:
             raise ValueError("article lines must end with CRLF")
         content_end = lf - 1
-        if b"\r" in article[start:content_end]:
+        if article.find(b"\r", start, content_end) != -1:
             raise ValueError("article contains CR outside a CRLF pair")
         if content_end - start > _MAX_ARTICLE_LINE_OCTETS:
             raise ValueError("article line exceeds 998 octets")

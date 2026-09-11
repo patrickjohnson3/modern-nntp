@@ -1,4 +1,5 @@
 import socket
+import tracemalloc
 
 import pytest
 
@@ -241,6 +242,37 @@ def test_post_rejects_oversized_line_before_sending_post(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
+    connection.close()
+    assert_received_exact(server, b"DATE\r\n")
+
+
+def test_post_rejects_large_line_without_copying_it(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, server = socket_pair
+    server.sendall(b"200 server ready\r\n111 20260814120000\r\n")
+    line_octets = 8 * 1024 * 1024
+    article = b"Subject: oversized body\r\n\r\n" + b"x" * line_octets + b"\r\n"
+    connection = connect("news.example")
+
+    # Exclude the caller-owned article and allow generous interpreter overhead,
+    # while detecting a temporary copy of the line during preflight validation.
+    already_tracing = tracemalloc.is_tracing()
+    if not already_tracing:
+        tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        with pytest.raises(ValueError, match="exceeds 998 octets"):
+            connection.post(article)
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
+
+    assert peak < line_octets // 4
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
     connection.close()
     assert_received_exact(server, b"DATE\r\n")
 
