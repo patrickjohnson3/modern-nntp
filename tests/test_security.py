@@ -2,6 +2,7 @@ import socket
 import ssl
 import threading
 import traceback
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,27 @@ def trusted_test_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=str(TLS_CERTIFICATE))
 
 
+@pytest.fixture
+def recorded_tls_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[ssl.SSLContext, list[ssl.SSLSocket]]]:
+    context = trusted_test_context()
+    wrapped: list[ssl.SSLSocket] = []
+    original_wrap = context.wrap_socket
+
+    def wrap_socket(sock: socket.socket, *, server_hostname: str) -> ssl.SSLSocket:
+        tls_sock = original_wrap(sock, server_hostname=server_hostname)
+        wrapped.append(tls_sock)
+        return tls_sock
+
+    monkeypatch.setattr(context, "wrap_socket", wrap_socket)
+    try:
+        yield context, wrapped
+    finally:
+        for tls_sock in wrapped:
+            tls_sock.close()
+
+
 def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,8 +238,11 @@ def test_connect_tls_verifies_hostname_and_closes_failed_handshake(
 
 @pytest.mark.parametrize("code", [400, 502])
 def test_connect_tls_preserves_greeting_rejection_and_closes(
-    monkeypatch: pytest.MonkeyPatch, code: int
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_tls_context: tuple[ssl.SSLContext, list[ssl.SSLSocket]],
+    code: int,
 ) -> None:
+    context, wrapped = recorded_tls_context
     client, server = make_socket_pair()
     monkeypatch.setattr(
         connection_module.socket, "create_connection", lambda address, timeout=None: client
@@ -227,10 +252,11 @@ def test_connect_tls_preserves_greeting_rejection_and_closes(
     )
 
     with pytest.raises(GreetingRejected) as caught:
-        connect_tls("news.example", context=trusted_test_context())
+        connect_tls("news.example", context=context)
 
     assert caught.value.response == StatusResponse(code, b"unavailable")
-    assert client.fileno() == -1
+    assert len(wrapped) == 1
+    assert wrapped[0].fileno() == -1
     thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert errors == []
@@ -246,10 +272,12 @@ def test_connect_tls_preserves_greeting_rejection_and_closes(
 )
 def test_connect_tls_greeting_failure_closes_transport(
     monkeypatch: pytest.MonkeyPatch,
+    recorded_tls_context: tuple[ssl.SSLContext, list[ssl.SSLSocket]],
     greeting: bytes | None,
     exception: type[BaseException],
     message: str,
 ) -> None:
+    context, wrapped = recorded_tls_context
     client, server = make_socket_pair()
     monkeypatch.setattr(
         connection_module.socket, "create_connection", lambda address, timeout=None: client
@@ -257,9 +285,10 @@ def test_connect_tls_greeting_failure_closes_transport(
     thread, _received, _server_names, errors = start_implicit_tls_peer(server, greeting)
 
     with pytest.raises(exception, match=message):
-        connect_tls("news.example", context=trusted_test_context())
+        connect_tls("news.example", context=context)
 
-    assert client.fileno() == -1
+    assert len(wrapped) == 1
+    assert wrapped[0].fileno() == -1
     thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert errors == []
