@@ -162,6 +162,9 @@ numeric or implicit-current article command returns both its number and
 Message-ID. Selecting a group clears that confirmed identity because `GROUP`
 does not return a Message-ID; `None` therefore means unknown or invalid rather
 than asserting that the server has no current article.
+An implicit-current success must match the confirmed current number when it
+is known (RFC 3977 Section 6.2.1.2). A mismatch closes the connection before any
+content is exposed because the session's selection can no longer be trusted.
 
 `NEXT` and `LAST` reuse `ArticleIdentity` and the single-line command path.
 They may be sent after a successful non-empty `GROUP` even while the local

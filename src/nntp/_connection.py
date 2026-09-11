@@ -950,6 +950,15 @@ class Connection:
                     f"{keyword} response article number does not match the request"
                 )
             if (
+                target is None
+                and self._current_article is not None
+                and identity.article_number != self._current_article.article_number
+            ):
+                raise ProtocolError(
+                    f"{keyword} response article number does not match "
+                    "the current article"
+                )
+            if (
                 requested_message_id is not None
                 and identity.message_id != requested_message_id
             ):
@@ -965,8 +974,8 @@ class Connection:
                     f"{keyword} response returned an article number without a group"
                 )
         except ProtocolError:
-            # A successful numeric form may already have changed the server's
-            # current article, and a multiline success leaves unread framing.
+            # An invalid success leaves selection uncertain, and a multiline
+            # success leaves unread framing.
             self.close()
             raise
 

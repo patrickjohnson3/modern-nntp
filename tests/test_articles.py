@@ -51,6 +51,33 @@ def test_stat_article_number_changes_current_article(
     assert_received_exact(server, b"GROUP example.group\r\nSTAT 42\r\n")
 
 
+def test_stat_current_article_preserves_confirmed_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"211 2 40 41 example.group\r\n",
+        b"223 40 <current@example>\r\n",
+        b"223 40 <current@example>\r\n",
+        b"205 closing connection\r\n",
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(40)
+    selected_group = connection.selected_group
+
+    response, identity = connection.stat()
+
+    assert response == StatusResponse(223, b"40 <current@example>")
+    assert identity == ArticleIdentity(40, "<current@example>")
+    assert connection.current_article == identity
+    assert connection.selected_group == selected_group
+    assert connection.closed is False
+    assert connection.quit().code == 205
+    assert scripted.sent == b"GROUP example.group\r\nSTAT 40\r\nSTAT\r\nQUIT\r\n"
+
+
 def test_stat_message_id_needs_no_group_and_does_not_select_an_article(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
@@ -140,6 +167,44 @@ def test_article_message_id_success_for_wrong_article_invalidates_session(
         b"GROUP example.group\r\nSTAT 40\r\n"
         + method_name.upper().encode()
         + b" <wanted@example>\r\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("method_name", "success_code"),
+    [("article", 220), ("head", 221), ("body", 222), ("stat", 223)],
+)
+def test_article_current_success_for_wrong_article_invalidates_session(
+    monkeypatch: pytest.MonkeyPatch, method_name: str, success_code: int
+) -> None:
+    # RFC 3977 sections 6.2.1.2 through 6.2.4: the implicit form uses the
+    # current article number and must not change it.
+    body = b"unread content\r\n.\r\n" if method_name != "stat" else b""
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"211 2 40 41 example.group\r\n",
+        b"223 40 <current@example>\r\n",
+        f"{success_code} 41 <other@example>\r\n".encode() + body,
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    connection.stat(40)
+    assert connection.current_article == ArticleIdentity(40, "<current@example>")
+
+    with pytest.raises(ProtocolError):
+        getattr(connection, method_name)()
+
+    assert connection.closed is True
+    assert scripted.closed is True
+    assert connection.selected_group is None
+    assert connection.current_article is None
+    with pytest.raises(ConnectionError, match="connection is closed"):
+        connection.stat(40)
+    assert scripted.sent == (
+        b"GROUP example.group\r\nSTAT 40\r\n"
+        + method_name.upper().encode()
+        + b"\r\n"
     )
 
 
