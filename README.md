@@ -105,8 +105,13 @@ pass `allow_insecure=True`.
 
 Applications should import from `nntp`. `connect()` returns the central
 `Connection`; `connect_tls()` opens implicit TLS on port 563 by default before
-reading the same validated greeting. `StatusResponse` and `ResponseClass`
-expose server outcomes.
+reading the same validated greeting. Obtain `ArticleContent` instances from
+`Connection.article()`, `Connection.head()`, or `Connection.body()`.
+`Connection` and `ArticleContent` are public types for using returned objects
+and for type annotations; their constructors are implementation details.
+Direct construction of these two types is not part of the supported API.
+
+`StatusResponse` and `ResponseClass` expose server outcomes.
 `ActiveGroup`, `GroupSelection`, `OverviewFormat`, `OverviewRecord`, and
 `ArticleIdentity` are immutable command results. `HeaderValue` is the immutable
 numeric row/value result for `HDR` and numeric/current `XHDR` requests.

@@ -190,6 +190,12 @@ exceptions distinguish caller misuse, protocol violations, rejected initial
 greetings, transport failure, and unusable connections without a response
 class hierarchy.
 
+`Connection` and `ArticleContent` have internal constructors despite being
+public types. Applications obtain connections through `connect()` or
+`connect_tls()`, and content streams through `article()`, `head()`, or `body()`.
+These entry points establish transport state and stream ownership before
+returning the objects; direct construction is outside the supported API.
+
 Connection ownership must be explicit. A client that opens a socket closes it,
 supports deterministic cleanup through a context manager, and remains safe to
 close more than once. `quit()` is the explicit protocol operation for orderly
