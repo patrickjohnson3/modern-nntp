@@ -93,7 +93,11 @@ class OverviewFormat:
 
 @dataclass(frozen=True, slots=True)
 class OverviewRecord:
-    """One article's overview data."""
+    """One article's overview data.
+
+    ``additional`` holds named optional fields in wire order as descriptor
+    and complete field bytes pairs. Absent fields are not synthesized.
+    """
 
     article_number: int
     subject: bytes
@@ -624,6 +628,9 @@ class Connection:
             raise ConnectionError("connection is closed")
 
         records: list[OverviewRecord] = []
+        additional_descriptors = {
+            field.lower(): field for field in overview_format.fields[7:]
+        }
         previous_number: int | None = None
         parse_error: ProtocolError | None = None
         try:
@@ -635,7 +642,7 @@ class Connection:
                 if parse_error is not None:
                     continue
                 try:
-                    record = _parse_overview_record(line, overview_format)
+                    record = _parse_overview_record(line, additional_descriptors)
                     if not _overview_target_contains(argument, record.article_number):
                         raise ProtocolError(
                             "overview record article number is outside the request"
@@ -1467,29 +1474,28 @@ def _validate_overview_format_fields(fields: tuple[bytes, ...]) -> None:
 
 
 def _parse_overview_record(
-    line: bytes, overview_format: OverviewFormat
+    line: bytes, additional_descriptors: dict[str, str]
 ) -> OverviewRecord:
     # RFC 3977 section 8.3 and verified erratum 1932 require all seven
-    # mandatory fields. Their contents may be empty; only trailing advertised
-    # additional fields may be omitted from the wire representation.
-    expected_values = len(overview_format.fields) + 1
-    values = line.split(b"\t", expected_values)
+    # mandatory fields after the article number, even when their values are empty.
+    values = line.split(b"\t")
     if len(values) < 8:
         raise ProtocolError("overview record is missing mandatory fields")
-    if len(values) > expected_values:
-        raise ProtocolError("overview record has more fields than advertised")
-    values.extend([b""] * (expected_values - len(values)))
 
     article_number = _parse_overview_article_number(values[0])
     byte_count = _parse_overview_count(values[6], b":bytes")
     line_count = _parse_overview_count(values[7], b":lines")
 
-    additional = tuple(zip(overview_format.fields[7:], values[8:]))
-    if any(
-        not _is_overview_additional_value(descriptor, value)
-        for descriptor, value in additional
-    ):
-        raise ProtocolError("overview record has an invalid additional field value")
+    # RFC 3977 section 8.2 permits LIST OVERVIEW.FMT to omit database fields.
+    # Optional values identify themselves; anonymous empty slots cannot safely
+    # be named from the advertised positions and must not cause padded entries.
+    additional = []
+    for value in values[8:]:
+        if not value:
+            continue
+        descriptor = _parse_overview_additional_descriptor(value)
+        descriptor = additional_descriptors.get(descriptor.lower(), descriptor)
+        additional.append((descriptor, value))
 
     return OverviewRecord(
         article_number=article_number,
@@ -1500,7 +1506,7 @@ def _parse_overview_record(
         references=values[5],
         byte_count=byte_count,
         line_count=line_count,
-        additional=additional,
+        additional=tuple(additional),
     )
 
 
@@ -1638,15 +1644,17 @@ def _is_overview_additional_field(value: bytes) -> bool:
     return value.lower().endswith(b":full") and _is_header_name(value[:-5])
 
 
-def _is_overview_additional_value(descriptor: str, value: bytes) -> bool:
-    if not value:
-        return True
-    descriptor_octets = descriptor.encode("ascii")
-    if descriptor.startswith(":"):
-        prefix = descriptor_octets + b" "
-    else:
-        prefix = descriptor_octets[:-5] + b": "
-    return value[: len(prefix)].lower() == prefix.lower()
+def _parse_overview_additional_descriptor(value: bytes) -> str:
+    # RFC 3977 section 9.4.3: a nonempty hdr-n-content begins with either
+    # header-name ":" SP or metadata-name SP, followed by uninterpreted bytes.
+    separator = value.find(b" ")
+    if separator >= 0:
+        name = value[:separator]
+        if _is_metadata_name(name):
+            return name.decode("ascii")
+        if name.endswith(b":") and _is_header_name(name[:-1]):
+            return name.decode("ascii") + "full"
+    raise ProtocolError("overview record has an invalid additional field value")
 
 
 def _is_header_name(value: bytes) -> bool:

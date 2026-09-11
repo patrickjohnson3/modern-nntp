@@ -128,6 +128,16 @@ does not add retry or delivery policy.
 
 ## Overview data
 
+RFC 3977 Section 8.2 permits `LIST OVERVIEW.FMT` to omit fields whose database
+consistency is unknown and requires omission of inconsistent fields. Section
+8.3.2 nevertheless returns all stored fields. The advertised optional fields
+therefore cannot be treated as a complete positional schema. Nonempty optional
+values carry their header or metadata names under Section 9.4.3's
+`hdr-n-content` grammar. The client identifies them by those names, including
+fields omitted from the advertisement, and retains their wire order. Anonymous
+empty optional fields are skipped because their identities cannot reliably be
+inferred from the advertisement; absent entries are never synthesized.
+
 RFC 3977 Section 8.3.2 and verified erratum
 [1932](https://www.rfc-editor.org/errata/eid1932) require the first eight
 `OVER` fields to be present, but the content of a field may be empty. The same

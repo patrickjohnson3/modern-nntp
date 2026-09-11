@@ -89,6 +89,13 @@ expose server outcomes.
 numeric row/value result for `HDR` and numeric/current `XHDR` requests.
 `OverviewRecord` exposes byte and line metadata as integers when available and
 as `None` when the server returns a mandatory field without a value.
+Its `additional` tuple contains received, named optional fields in wire order,
+including fields omitted from `LIST OVERVIEW.FMT`. Each pair contains a
+descriptor (`Header:full` or `:metadata`) and the complete field bytes.
+Advertised descriptor spelling is preserved; unadvertised descriptors use the
+received name. Absent fields and anonymous empty slots produce no entries;
+named empty values such as `Xref: ` remain present. Callers should look up fields
+by descriptor rather than assume a tuple position or padding to the format.
 `ArticleContent` is the one-shot line iterator returned by article commands.
 `GreetingRejected` reports a valid server refusal during connection setup,
 `PostError` reports a POST exchange that ended without a usable final outcome,

@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import OverviewFormat, OverviewRecord, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received
+from tests._socket_helpers import assert_received, use_scripted_socket
 
 OVERVIEW_FIELDS = (
     "Subject:",
@@ -394,7 +394,7 @@ def test_overview_sends_open_ended_range(
     connection.close()
 
 
-def test_overview_pads_omitted_trailing_additional_fields(
+def test_overview_omits_absent_additional_fields(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     _client, server = socket_pair
@@ -423,10 +423,104 @@ def test_overview_pads_omitted_trailing_additional_fields(
             references=b"",
             byte_count=0,
             line_count=0,
-            additional=(("Xref:full", b""), (":x-score", b"")),
+            additional=(),
         ),
     )
     connection.close()
+
+
+@pytest.mark.parametrize("method_name", ["overview", "xover"])
+@pytest.mark.parametrize("advertised", [(), ("XREF:FULL", ":X-SCORE")])
+def test_overview_identifies_optional_fields_by_name(
+    monkeypatch: pytest.MonkeyPatch,
+    method_name: str,
+    advertised: tuple[str, ...],
+) -> None:
+    # RFC 3977 sections 8.2/8.3 allow fields omitted from LIST OVERVIEW.FMT
+    # before and after advertised fields; nonempty optional values name themselves.
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n"
+        b"211 1 1 1 example.group\r\n"
+        b"215 format follows\r\n"
+        + encode_overview_format(OVERVIEW_FIELDS + advertised)
+        + b".\r\n224 overview follows\r\n"
+        b"1\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\t"
+        b"X-New: legacy-\xff\t\t:x-before 8\t"
+        b"xref: news.example example.group:1\t:x-score 9\t"
+        b"X-After: \t:x-empty \t\t\r\n.\r\n205 closing\r\n",
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    selected_group = connection.selected_group
+    _, overview_format = connection.list_overview_format()
+    assert overview_format is not None
+
+    response, records = getattr(connection, method_name)(1, overview_format)
+
+    assert response == StatusResponse(224, b"overview follows")
+    assert records == (
+        OverviewRecord(
+            article_number=1,
+            subject=b"Subject",
+            from_=b"From",
+            date=b"Date",
+            message_id=b"<id@example>",
+            references=b"",
+            byte_count=10,
+            line_count=1,
+            additional=(
+                ("X-New:full", b"X-New: legacy-\xff"),
+                (":x-before", b":x-before 8"),
+                (
+                    advertised[0] if advertised else "xref:full",
+                    b"xref: news.example example.group:1",
+                ),
+                (advertised[1] if advertised else ":x-score", b":x-score 9"),
+                ("X-After:full", b"X-After: "),
+                (":x-empty", b":x-empty "),
+            ),
+        ),
+    )
+    assert connection.selected_group == selected_group
+    assert connection.closed is False
+    assert scripted.sent == (
+        b"GROUP example.group\r\nLIST OVERVIEW.FMT\r\n"
+        + (b"OVER" if method_name == "overview" else b"XOVER") + b" 1\r\n"
+    )
+    assert connection.quit().code == 205
+
+
+@pytest.mark.parametrize("method_name", ["overview", "xover"])
+def test_overview_does_not_expand_missing_fields_across_records(
+    monkeypatch: pytest.MonkeyPatch, method_name: str,
+) -> None:
+    fields = OVERVIEW_FIELDS + tuple(f"X-Field-{i}:full" for i in range(1000))
+    rows = b"".join(
+        f"{i}\tS\tF\tD\t<id@example>\t\t1\t1\r\n".encode()
+        for i in range(1, 101)
+    )
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n211 100 1 100 example.group\r\n"
+        b"215 format follows\r\n"
+        + encode_overview_format(fields)
+        + b".\r\n224 overview follows\r\n" + rows
+        + b".\r\n205 closing\r\n",
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    _, overview_format = connection.list_overview_format()
+    assert overview_format is not None
+
+    response, records = getattr(connection, method_name)((1, 100), overview_format)
+
+    assert response.code == 224
+    assert [record.article_number for record in records] == list(range(1, 101))
+    assert all(record.additional == () for record in records)
+    assert connection.closed is False
+    assert connection.quit().code == 205
+    assert scripted.closed is True
 
 
 @pytest.mark.parametrize(
@@ -550,7 +644,7 @@ def test_overview_requires_a_selected_group_before_writing(
         ),
         (
             b"1\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\textra",
-            "more fields than advertised",
+            "invalid additional field value",
         ),
     ],
 )
@@ -579,8 +673,18 @@ def test_overview_rejects_malformed_record_after_consuming_block(
     connection.close()
 
 
-def test_overview_rejects_additional_value_that_does_not_match_format(
+@pytest.mark.parametrize("method_name", ["overview", "xover"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"Xref:value", b"Xref:", b"Bad:Name: value", b"X-\xff: value",
+        b":x-score", b":bad:name value", b": value", b"missing-name",
+    ],
+)
+def test_overview_rejects_malformed_additional_value(
     socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    value: bytes,
 ) -> None:
     client, server = socket_pair
     overview_format = OverviewFormat(OVERVIEW_FIELDS + ("Xref:full",))
@@ -589,15 +693,14 @@ def test_overview_rejects_additional_value_that_does_not_match_format(
         b"211 1 1 1 example.group\r\n"
         b"224 overview follows\r\n"
         b"1\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\t"
-        b"Path: not-an-xref\r\n"
-        b".\r\n"
+        + value + b"\r\n.\r\n"
         b"111 20260814120000\r\n"
     )
     connection = connect("news.example")
     connection.group("example.group")
 
     with pytest.raises(ProtocolError, match="invalid additional field value"):
-        connection.overview(1, overview_format)
+        getattr(connection, method_name)(1, overview_format)
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1

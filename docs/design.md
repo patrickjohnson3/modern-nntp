@@ -63,12 +63,23 @@ subject to the connection's aggregate multiline-response limits.
 After a semantic entry error, framing is drained through the terminator before
 the error is reported so the connection remains synchronized.
 
-Overview field order is explicit input to overview parsing and is not cached:
-RFC 3977 permits `LIST OVERVIEW.FMT` to return different results within one
-session. Callers can therefore choose when to rediscover it without hidden
-stale state. A caller-created format remains a simple immutable value, but the
-same grammar used for format discovery validates it before any `OVER` command
-is sent. Overview records are accumulated eagerly into an immutable tuple, but
+The advertised overview format is explicit input and is not cached: RFC 3977
+permits `LIST OVERVIEW.FMT` to return different results within one session.
+Callers can therefore choose when to rediscover it without hidden stale state.
+A caller-created format remains a simple immutable value, but the same grammar
+used for format discovery validates it before any `OVER` command is sent.
+Only the eight mandatory response fields have fixed positions. Optional fields
+identify themselves because the advertised format can omit database fields.
+`OverviewRecord.additional` contains received, named optional fields in wire
+order, including unadvertised fields. Known descriptors retain the spelling
+from the supplied format; other descriptors use the received name with `:full`
+for headers. Values retain their complete bytes, including the field name.
+Anonymous empty slots and omitted fields produce no entries; named fields with
+empty values are retained. This replaces padding every record to the advertised
+format, which could multiply a small response into many absent-field tuples.
+The descriptor lookup is built once per command, and result allocations depend
+on received fields rather than the product of format size and record count.
+Overview records are accumulated eagerly into an immutable tuple, but
 each logical multiline line is parsed as it arrives so the complete raw block
 is not also retained. Memory use remains proportional to the requested records
 plus the bounded receive buffer and wire line, subject to the same aggregate
