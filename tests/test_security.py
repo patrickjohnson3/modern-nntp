@@ -1,6 +1,7 @@
 import socket
 import ssl
 import threading
+import traceback
 from pathlib import Path
 
 import pytest
@@ -842,8 +843,8 @@ def test_authenticate_preserves_exact_non_utf8_byte_credentials(
         b"281 authentication accepted\r\n"
     )
     connection = connect("news.example")
-    username = b"synthetic-\xff-user-\xef\xbb\xbf"
-    password = b"synthetic-\xfe-pass-\x01\x7f"
+    username = b"synthetic-user-marker-\xff-\xef\xbb\xbf"
+    password = b"synthetic-password-marker-\xfe-\x01\x7f"
 
     response = connection.authenticate(
         username, password, allow_insecure=True
@@ -851,9 +852,10 @@ def test_authenticate_preserves_exact_non_utf8_byte_credentials(
 
     assert response == StatusResponse(281, b"")
     assert connection.authenticated is True
-    assert repr(username) not in repr(response)
-    assert repr(password) not in repr(response)
-    assert repr(password) not in repr(connection)
+    for marker in ("synthetic-user-marker", "synthetic-password-marker"):
+        assert marker not in str(response)
+        assert marker not in repr(response)
+        assert marker not in repr(connection)
     connection.close()
     assert_received_exact(
         server,
@@ -865,19 +867,19 @@ def test_authenticate_preserves_exact_non_utf8_byte_credentials(
 @pytest.mark.parametrize(
     ("username", "password"),
     [
-        ("", "test-only-password"),
-        (b"", b"test-only-password"),
-        ("test only user", "test-only-password"),
-        (b"test only user", b"test-only-password"),
-        ("test\tuser", "test-only-password"),
-        ("test\r\nDATE", "test-only-password"),
-        ("test\x00user", "test-only-password"),
-        ("test\ud800user", "test-only-password"),
-        ("test-only-user", "test only password"),
-        ("test-only-user", "test\r\nDATE"),
-        ("test-only-user", ""),
-        (b"test-only-user", b""),
-        (b"test-only-user", b"test\x00password"),
+        ("", "synthetic-password-marker"),
+        (b"", b"synthetic-password-marker"),
+        ("synthetic-user-marker with space", "synthetic-password-marker"),
+        (b"synthetic-user-marker with space", b"synthetic-password-marker"),
+        ("synthetic-user-marker\t", "synthetic-password-marker"),
+        ("synthetic-user-marker\r\nDATE", "synthetic-password-marker"),
+        ("synthetic-user-marker\x00", "synthetic-password-marker"),
+        ("synthetic-user-marker\ud800", "synthetic-password-marker"),
+        ("synthetic-user-marker", "synthetic-password-marker with space"),
+        ("synthetic-user-marker", "synthetic-password-marker\r\nDATE"),
+        ("synthetic-user-marker", ""),
+        (b"synthetic-user-marker", b""),
+        (b"synthetic-user-marker", b"synthetic-password-marker\x00"),
     ],
 )
 def test_authenticate_rejects_invalid_credentials_before_writing(
@@ -892,8 +894,14 @@ def test_authenticate_rejects_invalid_credentials_before_writing(
     with pytest.raises(ValueError) as caught:
         connection.authenticate(username, password, allow_insecure=True)
 
-    assert repr(username) not in repr(caught.value)
-    assert repr(password) not in repr(caught.value)
+    diagnostics = (
+        str(caught.value),
+        repr(caught.value),
+        "".join(traceback.format_exception(caught.value)),
+    )
+    for marker in ("synthetic-user-marker", "synthetic-password-marker"):
+        for diagnostic in diagnostics:
+            assert marker not in diagnostic
     assert connection.authenticated is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
