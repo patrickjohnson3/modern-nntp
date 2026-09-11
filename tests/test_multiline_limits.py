@@ -224,6 +224,35 @@ def test_reached_line_limit_bounds_receive_before_next_line_is_materialized(
     assert scripted.closed is True
 
 
+def test_exhausted_line_budget_overrides_remaining_octet_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized_line = b"x" * 10_000
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"101 capabilities follow\r\n",
+        b"VERSION 2\r\n",
+        oversized_line,
+    )
+    connection = connect(
+        "news.example", max_response_lines=1, max_response_octets=1024
+    )
+
+    assert_limit_failure(
+        connection,
+        connection.capabilities,
+        limit_name="max_response_lines",
+        limit=1,
+    )
+
+    # Only RFC 3977 section 3.1.1's three-octet terminator can still fit.
+    assert scripted.recv_sizes[-1] == 3
+    assert scripted._chunks == [oversized_line[3:]]
+    assert scripted.closed is True
+    assert scripted.sent == b"CAPABILITIES\r\n"
+
+
 @pytest.mark.parametrize(
     ("max_response_octets", "succeeds"),
     [(4, True), (3, False)],
