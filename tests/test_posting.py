@@ -4,7 +4,7 @@ import pytest
 
 import nntp._connection as connection_module
 from nntp import PostError, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received
+from tests._socket_helpers import assert_received_exact
 
 
 class FailingSendSocket:
@@ -90,7 +90,9 @@ def test_post_sends_exact_command_and_framed_article_bytes(
 
     assert initial == StatusResponse(340, b"send article")
     assert final == StatusResponse(240, b"article received")
-    assert_received(
+    assert all(value is not article for value in vars(connection).values())
+    connection.close()
+    assert_received_exact(
         server,
         b"POST\r\n"
         b"Subject: synthetic post\r\n"
@@ -104,8 +106,6 @@ def test_post_sends_exact_command_and_framed_article_bytes(
         b"non-ASCII: \xff\r\n"
         b".\r\n",
     )
-    assert all(value is not article for value in vars(connection).values())
-    connection.close()
 
 
 def test_post_accepts_empty_body_and_sends_exact_terminator(
@@ -120,8 +120,8 @@ def test_post_accepts_empty_body_and_sends_exact_terminator(
     assert initial.code == 340
     assert final is not None
     assert final.code == 240
-    assert_received(server, b"POST\r\nSubject: empty body\r\n\r\n.\r\n")
     connection.close()
+    assert_received_exact(server, b"POST\r\nSubject: empty body\r\n\r\n.\r\n")
 
 
 def test_post_initial_rejection_sends_no_article_and_preserves_connection(
@@ -141,8 +141,8 @@ def test_post_initial_rejection_sends_no_article_and_preserves_connection(
     assert final is None
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"POST\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"POST\r\nDATE\r\n")
 
 
 def test_post_final_rejection_preserves_connection_and_selection_state(
@@ -172,7 +172,8 @@ def test_post_final_rejection_preserves_connection_and_selection_state(
     assert connection.current_article == current_article
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\n"
         b"STAT 7\r\n"
@@ -181,7 +182,6 @@ def test_post_final_rejection_preserves_connection_and_selection_state(
         + b".\r\n"
         b"DATE\r\n",
     )
-    connection.close()
 
 
 def test_post_final_400_returns_status_and_closes_connection(
@@ -201,7 +201,7 @@ def test_post_final_400_returns_status_and_closes_connection(
     assert initial.code == 340
     assert final == StatusResponse(400, b"service discontinued")
     assert client.fileno() == -1
-    assert_received(server, b"POST\r\n" + article + b".\r\n")
+    assert_received_exact(server, b"POST\r\n" + article + b".\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
 
@@ -219,13 +219,13 @@ def test_post_accepts_maximum_logical_line_before_dot_stuffing(
 
     assert final is not None
     assert final.code == 240
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"POST\r\nSubject: boundary\r\n\r\n."
         + maximum_line
         + b"\r\n.\r\n",
     )
-    connection.close()
 
 
 def test_post_rejects_oversized_line_before_sending_post(
@@ -241,8 +241,8 @@ def test_post_rejects_oversized_line_before_sending_post(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -271,8 +271,8 @@ def test_post_rejects_malformed_article_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize("article", ["Subject: text\r\n\r\n", bytearray(b"X: y\r\n\r\n")])
@@ -287,8 +287,8 @@ def test_post_requires_bytes_article(
         connection.post(article)  # type: ignore[arg-type]
 
     assert connection._command("DATE").code == 111
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_post_with_unconsumed_article_stream_remains_a_precondition_error(
@@ -311,8 +311,8 @@ def test_post_with_unconsumed_article_stream_remains_a_precondition_error(
         connection.post(b"Subject: not attempted\r\n\r\n")
 
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nBODY 7\r\n")
     content.close()
+    assert_received_exact(server, b"GROUP example.group\r\nBODY 7\r\n")
 
 
 def test_generic_command_cannot_enter_post_continuation_state(
@@ -326,8 +326,8 @@ def test_generic_command_cannot_enter_post_continuation_state(
         connection._command("post")
 
     assert connection._command("DATE").code == 111
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_post_initial_send_failure_reports_transmission_did_not_begin(
@@ -374,7 +374,7 @@ def test_post_eof_while_waiting_for_initial_response_reports_no_transmission(
     assert isinstance(caught.value.__cause__, ConnectionError)
     assert "closed before complete response line" in str(caught.value.__cause__)
     assert client.fileno() == -1
-    assert_received(server, b"POST\r\n")
+    assert_received_exact(server, b"POST\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.post(b"Subject: retry\r\n\r\n")
 
@@ -395,7 +395,7 @@ def test_post_malformed_initial_response_reports_no_transmission(
     assert isinstance(caught.value.__cause__.__cause__, ValueError)
     assert connection.closed is True
     assert client.fileno() == -1
-    assert_received(server, b"POST\r\n")
+    assert_received_exact(server, b"POST\r\n")
 
 
 def test_post_eof_after_article_transmission_reports_possible_transmission(
@@ -414,7 +414,7 @@ def test_post_eof_after_article_transmission_reports_possible_transmission(
     assert isinstance(caught.value.__cause__, ConnectionError)
     assert "closed before complete response line" in str(caught.value.__cause__)
     assert client.fileno() == -1
-    assert_received(server, b"POST\r\n" + article + b".\r\n")
+    assert_received_exact(server, b"POST\r\n" + article + b".\r\n")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
 
@@ -495,7 +495,7 @@ def test_post_partial_article_send_failure_invalidates_connection(
     assert caught.value.__cause__ is failure
     assert failing_socket.send_calls == 2
     assert client.fileno() == -1
-    assert_received(server, b"POST\r\nSubj")
+    assert_received_exact(server, b"POST\r\nSubj")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
 
@@ -525,4 +525,4 @@ def test_post_terminator_send_failure_reports_possible_transmission(
     assert failing_socket.send_calls == 4
     assert connection.closed is True
     assert client.fileno() == -1
-    assert_received(server, b"POST\r\n" + article + b".")
+    assert_received_exact(server, b"POST\r\n" + article + b".")

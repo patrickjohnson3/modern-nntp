@@ -9,7 +9,7 @@ from nntp import (
     StatusResponse,
     connect,
 )
-from tests._socket_helpers import assert_received, use_scripted_socket
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 
 @pytest.mark.parametrize(
@@ -183,7 +183,7 @@ def test_quit_sends_exact_command_returns_205_and_clears_state(
     assert connection.selected_group is None
     assert connection.current_article is None
     assert client.fileno() == -1
-    assert_received(server, b"GROUP example.group\r\nSTAT 7\r\nQUIT\r\n")
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT 7\r\nQUIT\r\n")
 
 
 @pytest.mark.parametrize("status", [403, 502])
@@ -202,7 +202,7 @@ def test_quit_returns_generic_failure_and_still_closes(
     assert response == StatusResponse(status, b"shutdown rejected")
     assert connection.closed is True
     assert client.fileno() == -1
-    assert_received(server, b"QUIT\r\n")
+    assert_received_exact(server, b"QUIT\r\n")
 
 
 @pytest.mark.parametrize("status", [101, 200, 340])
@@ -220,7 +220,7 @@ def test_quit_rejects_unexpected_nonfailure_response_and_closes(
 
     assert connection.closed is True
     assert client.fileno() == -1
-    assert_received(server, b"QUIT\r\n")
+    assert_received_exact(server, b"QUIT\r\n")
 
 
 def test_quit_malformed_response_closes_connection(
@@ -235,7 +235,7 @@ def test_quit_malformed_response_closes_connection(
 
     assert connection.closed is True
     assert client.fileno() == -1
-    assert_received(server, b"QUIT\r\n")
+    assert_received_exact(server, b"QUIT\r\n")
 
 
 def test_quit_premature_eof_closes_connection(
@@ -251,7 +251,7 @@ def test_quit_premature_eof_closes_connection(
 
     assert connection.closed is True
     assert client.fileno() == -1
-    assert_received(server, b"QUIT\r\n")
+    assert_received_exact(server, b"QUIT\r\n")
 
 
 def test_quit_receive_failure_closes_connection(
@@ -295,4 +295,4 @@ def test_quit_with_unconsumed_article_closes_without_sending_command(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="article content stream is closed"):
         next(content)
-    assert_received(server, b"GROUP example.group\r\nBODY 7\r\n")
+    assert_received_exact(server, b"GROUP example.group\r\nBODY 7\r\n")

@@ -11,7 +11,7 @@ from nntp import (
     connect,
     connect_tls,
 )
-from tests._socket_helpers import assert_received, use_scripted_socket
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 OVERVIEW_FORMAT = OverviewFormat(
     (
@@ -336,7 +336,7 @@ def test_materializing_session_and_list_commands_obey_line_limit(
         limit_name="max_response_lines",
         limit=1,
     )
-    assert_received(server, command)
+    assert_received_exact(server, command)
 
 
 @pytest.mark.parametrize(
@@ -366,7 +366,7 @@ def test_overview_commands_obey_line_limit(
         limit=1,
     )
     assert connection.selected_group is None
-    assert_received(server, b"GROUP example.group\r\n" + keyword + b" 10-11\r\n")
+    assert_received_exact(server, b"GROUP example.group\r\n" + keyword + b" 10-11\r\n")
 
 
 @pytest.mark.parametrize(
@@ -398,7 +398,7 @@ def test_header_commands_obey_line_limit(
         limit=1,
     )
     assert connection.selected_group is None
-    assert_received(
+    assert_received_exact(
         server, b"GROUP example.group\r\n" + keyword + b" Subject 10-11\r\n"
     )
 

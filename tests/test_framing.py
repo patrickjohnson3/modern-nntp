@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import Connection, OverviewFormat, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received, use_scripted_socket
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 
 def begin_multiline(
@@ -38,9 +38,9 @@ def test_command_writes_crlf_terminated_utf8_and_returns_response(
 
     response = connection._command("XTEST", "first", "caf\N{LATIN SMALL LETTER E WITH ACUTE}")
 
-    assert_received(server, b"XTEST first caf\xc3\xa9\r\n")
     assert response == StatusResponse(290, b"extension succeeded")
     connection.close()
+    assert_received_exact(server, b"XTEST first caf\xc3\xa9\r\n")
 
 
 def test_command_without_arguments_writes_keyword_and_crlf(
@@ -52,9 +52,9 @@ def test_command_without_arguments_writes_keyword_and_crlf(
 
     response = connection._command("DATE")
 
-    assert_received(server, b"DATE\r\n")
     assert response == StatusResponse(111, b"20260813120000")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -73,8 +73,8 @@ def test_command_rejects_invalid_keyword_without_writing_or_closing(
 
     assert client.fileno() != -1
     assert connection._command("DATE").code == 111
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -102,8 +102,8 @@ def test_command_rejects_invalid_argument_without_writing_or_closing(
 
     assert client.fileno() != -1
     assert connection._command("DATE").code == 111
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_command_accepts_exactly_497_argument_octets(
@@ -115,9 +115,9 @@ def test_command_accepts_exactly_497_argument_octets(
 
     response = connection._command("XAA", "x" * 497)
 
-    assert_received(server, b"XAA " + b"x" * 497 + b"\r\n")
     assert response.code == 290
     connection.close()
+    assert_received_exact(server, b"XAA " + b"x" * 497 + b"\r\n")
 
 
 @pytest.mark.parametrize(
@@ -135,8 +135,8 @@ def test_command_rejects_more_than_497_argument_octets_before_writing(
 
     assert client.fileno() != -1
     assert connection._command("DATE").code == 111
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_command_rejects_line_longer_than_512_octets_before_writing(
@@ -151,8 +151,8 @@ def test_command_rejects_line_longer_than_512_octets_before_writing(
 
     assert client.fileno() != -1
     assert connection._command("DATE").code == 111
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_command_accepts_exactly_512_octet_line(
@@ -165,9 +165,9 @@ def test_command_accepts_exactly_512_octet_line(
 
     response = connection._command(keyword)
 
-    assert_received(server, keyword.encode() + b"\r\n")
     assert response.code == 290
     connection.close()
+    assert_received_exact(server, keyword.encode() + b"\r\n")
 
 
 def test_command_returns_server_error_without_invalidating_session(
@@ -187,8 +187,8 @@ def test_command_returns_server_error_without_invalidating_session(
     assert rejected == StatusResponse(500, b"unknown command")
     assert next_response.code == 111
     assert client.fileno() != -1
-    assert_received(server, b"XUNKNOWN\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"XUNKNOWN\r\nDATE\r\n")
 
 
 def test_command_returns_400_and_invalidates_session(
@@ -204,7 +204,7 @@ def test_command_returns_400_and_invalidates_session(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"XTEST\r\n")
+    assert_received_exact(server, b"XTEST\r\n")
 
 
 @pytest.mark.parametrize(
@@ -218,20 +218,19 @@ def test_command_returns_400_and_invalidates_session(
     ],
 )
 def test_command_protocol_failure_invalidates_session(
-    socket_pair: tuple[socket.socket, socket.socket], response: bytes, message: str
+    monkeypatch: pytest.MonkeyPatch, response: bytes, message: str
 ) -> None:
-    client, server = socket_pair
-    server.sendall(b"200 server ready\r\n" + response)
+    scripted = use_scripted_socket(monkeypatch, b"200 server ready\r\n", response)
     connection = connect("news.example")
 
     with pytest.raises(ProtocolError, match=message):
         connection._command("XTEST")
 
     assert connection.closed is True
-    assert client.fileno() == -1
+    assert scripted.closed is True
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"XTEST\r\n")
+    assert scripted.sent == b"XTEST\r\n"
 
 
 def test_command_premature_eof_invalidates_session_after_complete_write(
@@ -248,7 +247,7 @@ def test_command_premature_eof_invalidates_session_after_complete_write(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"XTEST\r\n")
+    assert_received_exact(server, b"XTEST\r\n")
 
 
 def test_receive_buffer_retains_later_protocol_lines(
@@ -312,8 +311,8 @@ def test_read_multiline_returns_dot_unstuffed_body_and_preserves_framing(
     assert body == b"first line\r\nsecond line\r\n"
     assert following == StatusResponse(111, b"20260814120000")
     assert client.fileno() != -1
-    assert_received(server, b"XBLOCK\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"XBLOCK\r\nDATE\r\n")
 
 
 def test_read_multiline_accepts_immediate_terminator(
@@ -538,7 +537,7 @@ def test_read_multiline_eof_before_terminator_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._read_multiline()
-    assert_received(server, b"XBLOCK\r\n")
+    assert_received_exact(server, b"XBLOCK\r\n")
 
 
 def test_read_multiline_transport_failure_invalidates_connection(
@@ -642,4 +641,4 @@ def test_command_specific_methods_reject_unexpected_nonfailure_status(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, expected_wire)
+    assert_received_exact(server, expected_wire)

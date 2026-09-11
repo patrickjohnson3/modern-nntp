@@ -21,7 +21,7 @@ from nntp import (
     connect,
     connect_tls,
 )
-from tests._socket_helpers import assert_received, make_socket_pair
+from tests._socket_helpers import assert_received_exact, make_socket_pair
 
 
 def test_package_root_defines_the_supported_api() -> None:
@@ -167,7 +167,7 @@ def test_public_reader_workflow_uses_only_package_root_api(
 
         assert connection.closed is True
         assert client_socket.fileno() == -1
-        assert_received(server_socket, expected_wire)
+        assert_received_exact(server_socket, expected_wire)
     finally:
         client_socket.close()
         server_socket.close()

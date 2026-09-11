@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import OverviewFormat, OverviewRecord, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received, use_scripted_socket
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 OVERVIEW_FIELDS = (
     "Subject:",
@@ -41,8 +41,8 @@ def test_list_overview_format_discovers_required_and_additional_fields(
 
     assert response == StatusResponse(215, b"Overview format follows")
     assert overview_format == OverviewFormat(fields)
-    assert_received(server, b"LIST OVERVIEW.FMT\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST OVERVIEW.FMT\r\n")
 
 
 def test_list_overview_format_accepts_case_and_legacy_metadata_names(
@@ -126,8 +126,8 @@ def test_list_overview_format_rejects_malformed_format_after_consuming_body(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize("status", [403, 503])
@@ -148,8 +148,8 @@ def test_list_overview_format_returns_rejection_without_reading_a_body(
     assert overview_format is None
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST OVERVIEW.FMT\r\nDATE\r\n")
 
 
 def test_list_overview_format_is_discovered_afresh_on_each_call(
@@ -172,8 +172,8 @@ def test_list_overview_format_is_discovered_afresh_on_each_call(
 
     assert first == OVERVIEW_FORMAT
     assert second == OverviewFormat(OVERVIEW_FIELDS + ("Xref:full",))
-    assert_received(server, b"LIST OVERVIEW.FMT\r\nLIST OVERVIEW.FMT\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST OVERVIEW.FMT\r\nLIST OVERVIEW.FMT\r\n")
 
 
 def test_overview_discovers_format_then_parses_multiple_range_records(
@@ -234,11 +234,11 @@ def test_overview_discovers_format_then_parses_multiple_range_records(
             ),
         ),
     )
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\nLIST OVERVIEW.FMT\r\nOVER 10-12\r\n",
     )
-    connection.close()
 
 
 def test_overview_sends_single_article_number(
@@ -258,8 +258,8 @@ def test_overview_sends_single_article_number(
     _response, records = connection.overview(42, OVERVIEW_FORMAT)
 
     assert records[0].article_number == 42
-    assert_received(server, b"GROUP example.group\r\nOVER 42\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 42\r\n")
 
 
 def test_overview_accepts_caller_created_legacy_format(
@@ -294,8 +294,8 @@ def test_overview_accepts_caller_created_legacy_format(
     assert records[0].additional == (
         ("Xref:full", b"Xref: news.example example.group:42"),
     )
-    assert_received(server, b"GROUP example.group\r\nOVER 42\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 42\r\n")
 
 
 @pytest.mark.parametrize(
@@ -345,8 +345,8 @@ def test_overview_rejects_invalid_caller_format_before_writing(
     assert connection.current_article == current_article
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nSTAT 1\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT 1\r\nDATE\r\n")
 
 
 def test_overview_rejects_non_string_format_field_before_writing(
@@ -369,8 +369,8 @@ def test_overview_rejects_non_string_format_field_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")
 
 
 def test_overview_sends_open_ended_range(
@@ -390,8 +390,8 @@ def test_overview_sends_open_ended_range(
     _response, records = connection.overview((42, None), OVERVIEW_FORMAT)
 
     assert records[0].article_number == 42
-    assert_received(server, b"GROUP example.group\r\nOVER 42-\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 42-\r\n")
 
 
 def test_overview_omits_absent_additional_fields(
@@ -553,8 +553,8 @@ def test_overview_accepts_empty_mandatory_metadata_without_conflating_zero(
         (123, None),
         (None, 0),
     ]
-    assert_received(server, b"GROUP example.group\r\n" + command)
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\n" + command)
 
 
 def test_overview_preserves_legacy_encoded_and_legal_control_octets(
@@ -603,8 +603,8 @@ def test_overview_rejects_invalid_target_before_writing(
     assert connection._command("DATE").code == 111
     assert connection.selected_group is not None
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")
 
 
 def test_overview_requires_a_selected_group_before_writing(
@@ -619,8 +619,8 @@ def test_overview_requires_a_selected_group_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -669,8 +669,8 @@ def test_overview_rejects_malformed_record_after_consuming_block(
     assert connection._command("DATE").code == 111
     assert connection.selected_group is not None
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nOVER 1\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 1\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize("method_name", ["overview", "xover"])
@@ -770,8 +770,8 @@ def test_overview_returns_failure_without_invalidating_connection(
     assert connection.selected_group == selected
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nOVER 99-100\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 99-100\r\nDATE\r\n")
 
 
 def test_overview_rejects_empty_success_block_without_losing_framing(
@@ -840,7 +840,7 @@ def test_overview_multiline_framing_failure_invalidates_connection_and_state(
     assert connection.selected_group is None
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.overview(1, OVERVIEW_FORMAT)
-    assert_received(server, b"GROUP example.group\r\nOVER 1\r\n")
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 1\r\n")
 
 
 def test_xover_compatibility_reuses_overview_result_model_without_fallback(
@@ -873,8 +873,8 @@ def test_xover_compatibility_reuses_overview_result_model_without_fallback(
             additional=(),
         ),
     )
-    assert_received(server, b"GROUP example.group\r\nXOVER 42\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nXOVER 42\r\n")
 
 
 @pytest.mark.parametrize("status", [420, 500, 501, 502])
@@ -953,8 +953,8 @@ def test_xover_malformed_record_drains_block_before_reporting_error(
     assert connection.selected_group is not None
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nXOVER 42\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nXOVER 42\r\nDATE\r\n")
 
 
 def test_xover_rejects_unexpected_nonfailure_status_and_closes(
@@ -1019,5 +1019,5 @@ def test_overview_rejection_does_not_silently_send_xover_fallback(
     assert connection._command("DATE").code == 111
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nOVER 42\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 42\r\nDATE\r\n")

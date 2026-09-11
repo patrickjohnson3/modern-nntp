@@ -61,8 +61,8 @@ def use_scripted_socket(
     return scripted
 
 
-def assert_received(sock: socket.socket, expected: bytes) -> None:
-    """Assert that exactly the expected octets arrive, tolerating short reads."""
+def assert_received_prefix(sock: socket.socket, expected: bytes) -> None:
+    """Read the expected prefix, leaving later octets for the next protocol step."""
     received = bytearray()
     while len(received) < len(expected):
         try:
@@ -80,3 +80,9 @@ def assert_received(sock: socket.socket, expected: bytes) -> None:
         received.extend(chunk)
 
     assert bytes(received) == expected
+
+
+def assert_received_exact(sock: socket.socket, expected: bytes) -> None:
+    """Assert the complete output through EOF; the sending side must be closed."""
+    assert_received_prefix(sock, expected)
+    assert sock.recv(1) == b"", "unexpected trailing protocol bytes"

@@ -4,7 +4,7 @@ import pytest
 
 import nntp._connection as connection_module
 from nntp import ActiveGroup, GroupSelection, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received, use_scripted_socket
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 
 def test_capabilities_sends_command_and_parses_normal_response(
@@ -29,8 +29,8 @@ def test_capabilities_sends_command_and_parses_normal_response(
         "READER": (),
         "POST": (),
     }
-    assert_received(server, b"CAPABILITIES\r\n")
     connection.close()
+    assert_received_exact(server, b"CAPABILITIES\r\n")
 
 def test_capabilities_preserves_arguments_and_accepts_space_or_tab_separators(
     socket_pair: tuple[socket.socket, socket.socket],
@@ -117,8 +117,8 @@ def test_capabilities_rejects_empty_list_without_losing_framing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"CAPABILITIES\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -154,8 +154,8 @@ def test_capabilities_rejects_malformed_line_without_losing_framing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"CAPABILITIES\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -221,8 +221,8 @@ def test_capabilities_returns_rejection_without_reading_multiline_body(
     assert capabilities == {}
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"CAPABILITIES\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"CAPABILITIES\r\nDATE\r\n")
 
 
 def test_capabilities_multiline_failure_invalidates_connection(
@@ -243,7 +243,7 @@ def test_capabilities_multiline_failure_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.capabilities()
-    assert_received(server, b"CAPABILITIES\r\n")
+    assert_received_exact(server, b"CAPABILITIES\r\n")
 
 
 def test_capabilities_fetches_current_list_on_every_call(
@@ -270,8 +270,8 @@ def test_capabilities_fetches_current_list_on_every_call(
     assert "STARTTLS" not in first
     assert "STARTTLS" in second
     assert "READER" not in second
-    assert_received(server, b"CAPABILITIES\r\nCAPABILITIES\r\n")
     connection.close()
+    assert_received_exact(server, b"CAPABILITIES\r\nCAPABILITIES\r\n")
 
 
 def test_list_active_sends_command_and_parses_multiple_groups(
@@ -294,8 +294,8 @@ def test_list_active_sends_command_and_parses_multiple_groups(
         ActiveGroup("comp.lang.python", 123, 100, "y"),
         ActiveGroup("example.moderated", 9, 10, "m"),
     )
-    assert_received(server, b"LIST ACTIVE\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST ACTIVE\r\n")
 
 
 def test_list_active_parses_lines_before_receiving_complete_body(
@@ -471,8 +471,8 @@ def test_list_active_rejects_malformed_group_name_without_losing_framing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST ACTIVE\r\nDATE\r\n")
 
 
 def test_list_active_drains_remainder_after_late_semantic_error(
@@ -497,8 +497,8 @@ def test_list_active_drains_remainder_after_late_semantic_error(
     assert connection.closed is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST ACTIVE\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -605,8 +605,8 @@ def test_list_active_returns_rejection_without_reading_body_or_closing(
     assert connection.closed is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"LIST ACTIVE\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"LIST ACTIVE\r\nDATE\r\n")
 
 
 def test_list_active_multiline_failure_invalidates_connection(
@@ -628,7 +628,7 @@ def test_list_active_multiline_failure_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.list_active()
-    assert_received(server, b"LIST ACTIVE\r\n")
+    assert_received_exact(server, b"LIST ACTIVE\r\n")
 
 
 def test_group_sends_command_and_parses_realistic_selection(
@@ -654,8 +654,8 @@ def test_group_sends_command_and_parses_realistic_selection(
     )
     assert selection == expected
     assert connection.selected_group == expected
-    assert_received(server, b"GROUP misc.test\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP misc.test\r\n")
 
 
 def test_group_decodes_server_returned_canonical_name(
@@ -677,8 +677,8 @@ def test_group_decodes_server_returned_canonical_name(
     assert selection == GroupSelection(canonical.decode(), 10, 1, 10)
     assert selection.name != requested
     assert isinstance(selection.name, str)
-    assert_received(server, b"GROUP " + requested.encode() + b"\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP " + requested.encode() + b"\r\n")
 
 
 @pytest.mark.parametrize(
@@ -730,7 +730,7 @@ def test_group_malformed_success_response_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.group("misc.test")
-    assert_received(server, b"GROUP misc.test\r\n")
+    assert_received_exact(server, b"GROUP misc.test\r\n")
 
 
 @pytest.mark.parametrize(
@@ -845,8 +845,8 @@ def test_group_rejects_invalid_requested_name_without_writing_or_changing_state(
     assert connection.selected_group == existing
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP existing.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP existing.group\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize("status", [411, 503])
@@ -870,11 +870,11 @@ def test_group_rejection_preserves_response_connection_and_prior_selection(
     assert connection.selected_group == existing
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP existing.group\r\nGROUP requested.group\r\nDATE\r\n",
     )
-    connection.close()
 
 
 def test_group_malformed_211_clears_prior_selection_and_invalidates_connection(
@@ -896,7 +896,7 @@ def test_group_malformed_211_clears_prior_selection_and_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.group("existing.group")
-    assert_received(
+    assert_received_exact(
         server,
         b"GROUP existing.group\r\nGROUP replacement.group\r\n",
     )
@@ -918,7 +918,7 @@ def test_group_transport_failure_clears_selection_and_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.group("existing.group")
-    assert_received(
+    assert_received_exact(
         server,
         b"GROUP existing.group\r\nGROUP replacement.group\r\n",
     )

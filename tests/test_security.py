@@ -9,7 +9,8 @@ import nntp._connection as connection_module
 from nntp import GreetingRejected, ProtocolError, StatusResponse, connect, connect_tls
 from tests._socket_helpers import (
     TEST_SOCKET_TIMEOUT,
-    assert_received,
+    assert_received_exact,
+    assert_received_prefix,
     make_socket_pair,
     use_scripted_socket,
 )
@@ -295,7 +296,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
     connection = connect("news.example")
     connection.group("example.group")
     connection.stat(10)
-    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\n")
+    assert_received_prefix(server, b"GROUP example.group\r\nSTAT 10\r\n")
     thread, received, server_names, errors = start_tls_peer(
         server, (b"111 20260814120000\r\n",)
     )
@@ -411,14 +412,14 @@ def test_starttls_rejection_preserves_plaintext_connection_and_state(
     assert connection.current_article == identity
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\n"
         b"STAT 10\r\n"
         b"STARTTLS\r\n"
         b"DATE\r\n",
     )
-    connection.close()
 
 
 @pytest.mark.parametrize("code", [480, 483])
@@ -433,7 +434,7 @@ def test_starttls_rejects_prohibited_response_status(
         connection.starttls(trusted_test_context())
 
     assert client.fileno() == -1
-    assert_received(server, b"STARTTLS\r\n")
+    assert_received_exact(server, b"STARTTLS\r\n")
 
 
 def test_starttls_rejects_unexpected_success_status(
@@ -447,7 +448,7 @@ def test_starttls_rejects_unexpected_success_status(
         connection.starttls(trusted_test_context())
 
     assert client.fileno() == -1
-    assert_received(server, b"STARTTLS\r\n")
+    assert_received_exact(server, b"STARTTLS\r\n")
 
 
 def test_starttls_malformed_response_invalidates_connection(
@@ -463,7 +464,7 @@ def test_starttls_malformed_response_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"STARTTLS\r\n")
+    assert_received_exact(server, b"STARTTLS\r\n")
 
 
 def test_starttls_premature_eof_invalidates_connection(
@@ -480,7 +481,7 @@ def test_starttls_premature_eof_invalidates_connection(
     assert client.fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"STARTTLS\r\n")
+    assert_received_exact(server, b"STARTTLS\r\n")
 
 
 def test_starttls_rejects_buffered_plaintext_after_382(
@@ -519,8 +520,8 @@ def test_starttls_rejects_invalid_context_without_writing(
     assert connection.closed is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_authenticate_user_pass_over_tls_preserves_selected_article_state(
@@ -588,8 +589,8 @@ def test_authenticate_user_can_complete_without_sending_pass(
     assert connection.authenticated is True
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
 
 
 def test_authenticate_refuses_plaintext_by_default_without_writing(
@@ -605,8 +606,8 @@ def test_authenticate_refuses_plaintext_by_default_without_writing(
     assert connection.authenticated is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_generic_command_cannot_bypass_authentication_security_policy(
@@ -621,8 +622,8 @@ def test_generic_command_cannot_bypass_authentication_security_policy(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_authenticate_requires_boolean_insecure_override_without_writing(
@@ -641,8 +642,8 @@ def test_authenticate_requires_boolean_insecure_override_without_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_authenticate_user_rejection_preserves_session_and_selection(
@@ -671,14 +672,14 @@ def test_authenticate_user_rejection_preserves_session_and_selection(
     assert "test-only-user" not in repr(response)
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\n"
         b"STAT 10\r\n"
         b"AUTHINFO USER test-only-user\r\n"
         b"DATE\r\n",
     )
-    connection.close()
 
 
 def test_authenticate_may_retry_after_rejection(
@@ -703,12 +704,12 @@ def test_authenticate_may_retry_after_rejection(
     assert accepted.code == 281
     assert connection.authenticated is True
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"AUTHINFO USER first-test-user\r\n"
         b"AUTHINFO USER second-test-user\r\n",
     )
-    connection.close()
 
 
 def test_authenticate_pass_rejection_preserves_session_and_selection(
@@ -738,7 +739,8 @@ def test_authenticate_pass_rejection_preserves_session_and_selection(
     assert "test-only-password" not in repr(response)
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\n"
         b"STAT 10\r\n"
@@ -746,7 +748,6 @@ def test_authenticate_pass_rejection_preserves_session_and_selection(
         b"AUTHINFO PASS test-only-password\r\n"
         b"DATE\r\n",
     )
-    connection.close()
 
 
 def test_authenticate_allows_fresh_capability_discovery_after_success(
@@ -770,12 +771,12 @@ def test_authenticate_allows_fresh_capability_discovery_after_success(
 
     assert response.code == 101
     assert capabilities == {"VERSION": ("2",), "READER": ()}
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"AUTHINFO USER test-only-user\r\n"
         b"CAPABILITIES\r\n",
     )
-    connection.close()
 
 
 def test_authenticate_success_prevents_reauthentication_and_later_starttls(
@@ -801,8 +802,8 @@ def test_authenticate_success_prevents_reauthentication_and_later_starttls(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"AUTHINFO USER test-only-user\r\nDATE\r\n")
 
 
 def test_authenticate_accepts_corrected_rfc_credential_octets(
@@ -823,12 +824,12 @@ def test_authenticate_accepts_corrected_rfc_credential_octets(
     )
 
     assert response.code == 281
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"AUTHINFO USER test\x01-user\x7f-caf\xc3\xa9\xef\xbb\xbf\r\n"
         b"AUTHINFO PASS test\x0b-password\r\n",
     )
-    connection.close()
 
 
 def test_authenticate_preserves_exact_non_utf8_byte_credentials(
@@ -853,12 +854,12 @@ def test_authenticate_preserves_exact_non_utf8_byte_credentials(
     assert repr(username) not in repr(response)
     assert repr(password) not in repr(response)
     assert repr(password) not in repr(connection)
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"AUTHINFO USER " + username + b"\r\n"
         b"AUTHINFO PASS " + password + b"\r\n",
     )
-    connection.close()
 
 
 @pytest.mark.parametrize(
@@ -896,8 +897,8 @@ def test_authenticate_rejects_invalid_credentials_before_writing(
     assert connection.authenticated is False
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_authenticate_password_required_without_password_sends_no_pass(
@@ -920,8 +921,8 @@ def test_authenticate_password_required_without_password_sends_no_pass(
     assert connection.authenticated is False
     assert connection._command("DATE") == StatusResponse(111, b"20260814120000")
     assert client.fileno() != -1
-    assert_received(server, b"AUTHINFO USER synthetic-user\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"AUTHINFO USER synthetic-user\r\nDATE\r\n")
 
 
 def test_authenticate_enforces_authinfo_argument_octet_limit_before_writing(
@@ -936,8 +937,8 @@ def test_authenticate_enforces_authinfo_argument_octet_limit_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_authenticate_accepts_exactly_497_authinfo_argument_octets(
@@ -952,8 +953,8 @@ def test_authenticate_accepts_exactly_497_authinfo_argument_octets(
     )
 
     assert response.code == 281
-    assert_received(server, b"AUTHINFO USER " + b"u" * 492 + b"\r\n")
     connection.close()
+    assert_received_exact(server, b"AUTHINFO USER " + b"u" * 492 + b"\r\n")
 
 
 @pytest.mark.parametrize("status", [200, 480])
@@ -980,7 +981,7 @@ def test_authenticate_invalid_user_status_invalidates_connection_without_pass(
         connection.authenticate(
             "test-only-user", "test-only-password", allow_insecure=True
         )
-    assert_received(server, b"AUTHINFO USER test-only-user\r\n")
+    assert_received_exact(server, b"AUTHINFO USER test-only-user\r\n")
 
 
 def test_authenticate_rejects_second_password_continuation_and_closes(
@@ -1001,7 +1002,7 @@ def test_authenticate_rejects_second_password_continuation_and_closes(
 
     assert client.fileno() == -1
     assert connection.authenticated is False
-    assert_received(
+    assert_received_exact(
         server,
         b"AUTHINFO USER test-only-user\r\n"
         b"AUTHINFO PASS test-only-password\r\n",
@@ -1023,7 +1024,7 @@ def test_authenticate_malformed_user_response_invalidates_connection(
     assert connection.authenticated is False
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
-    assert_received(server, b"AUTHINFO USER test-only-user\r\n")
+    assert_received_exact(server, b"AUTHINFO USER test-only-user\r\n")
 
 
 def test_authenticate_user_eof_invalidates_connection(
@@ -1041,7 +1042,7 @@ def test_authenticate_user_eof_invalidates_connection(
 
     assert client.fileno() == -1
     assert connection.authenticated is False
-    assert_received(server, b"AUTHINFO USER test-only-user\r\n")
+    assert_received_exact(server, b"AUTHINFO USER test-only-user\r\n")
 
 
 def test_authenticate_pass_eof_invalidates_connection_and_state(
@@ -1068,7 +1069,7 @@ def test_authenticate_pass_eof_invalidates_connection_and_state(
     assert connection.authenticated is False
     assert connection.selected_group is None
     assert connection.current_article is None
-    assert_received(
+    assert_received_exact(
         server,
         b"GROUP example.group\r\n"
         b"STAT 10\r\n"

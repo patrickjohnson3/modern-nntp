@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import HeaderValue, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received
+from tests._socket_helpers import assert_received_exact
 
 
 def test_hdr_parses_range_values_as_bytes_and_preserves_state(
@@ -38,11 +38,11 @@ def test_hdr_parses_range_values_as_bytes_and_preserves_state(
     assert connection.current_article == current
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\nSTAT 10\r\nHDR Newsgroups 10-12\r\n",
     )
-    connection.close()
 
 
 def test_hdr_message_id_needs_no_group_and_accepts_zero_article_number(
@@ -60,8 +60,8 @@ def test_hdr_message_id_needs_no_group_and_accepts_zero_article_number(
     assert values == (HeaderValue(0, b"subject value"),)
     assert connection.selected_group is None
     assert connection.current_article is None
-    assert_received(server, b"HDR Subject <article@example>\r\n")
     connection.close()
+    assert_received_exact(server, b"HDR Subject <article@example>\r\n")
 
 
 def test_hdr_message_id_rejects_article_number_without_selected_group(
@@ -104,8 +104,8 @@ def test_hdr_current_article_uses_confirmed_group_current_state(
 
     assert response.code == 225
     assert values == (HeaderValue(42, b"123"),)
-    assert_received(server, b"GROUP example.group\r\nHDR :bytes\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nHDR :bytes\r\n")
 
 
 @pytest.mark.parametrize("status", [423, 500, 501, 503])
@@ -243,8 +243,8 @@ def test_hdr_malformed_success_drains_framing_before_reporting_error(
     assert connection.selected_group is not None
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nHDR Subject 10-12\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nHDR Subject 10-12\r\nDATE\r\n")
 
 
 def test_hdr_premature_eof_invalidates_connection_and_state(
@@ -285,8 +285,8 @@ def test_hdr_rejects_invalid_field_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")
 
 
 def test_xhdr_compatibility_parses_numeric_range_independently_from_hdr(
@@ -311,8 +311,8 @@ def test_xhdr_compatibility_parses_numeric_range_independently_from_hdr(
         HeaderValue(20, b"first,second"),
         HeaderValue(21, b"legacy-\xff"),
     )
-    assert_received(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\n")
 
 
 @pytest.mark.parametrize("body", [b"", b"(none)\r\n"])
@@ -349,8 +349,8 @@ def test_xhdr_accepts_documented_legacy_no_match_responses(
     assert connection._command("DATE").code == 111
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\n" + command + b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\n" + command + b"DATE\r\n")
 
 
 @pytest.mark.parametrize(
@@ -391,8 +391,8 @@ def test_xhdr_rejects_malformed_no_match_marker_after_draining_block(
     assert connection._command("DATE").code == 111
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize("status", [420, 500, 501, 502])
@@ -564,8 +564,8 @@ def test_xhdr_rejects_message_id_form_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_xhdr_rejects_standardized_metadata_name_before_writing(
@@ -585,5 +585,5 @@ def test_xhdr_rejects_standardized_metadata_name_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")

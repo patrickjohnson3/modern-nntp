@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import ArticleContent, ArticleIdentity, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received, use_scripted_socket
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 
 def test_stat_current_article_returns_identity_and_confirms_current_state(
@@ -26,8 +26,8 @@ def test_stat_current_article_returns_identity_and_confirms_current_state(
     )
     assert identity == expected
     assert connection.current_article == expected
-    assert_received(server, b"GROUP example.group\r\nSTAT\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT\r\n")
 
 
 def test_stat_article_number_changes_current_article(
@@ -46,8 +46,8 @@ def test_stat_article_number_changes_current_article(
 
     assert identity == ArticleIdentity(42, "<article.42@example>")
     assert connection.current_article == identity
-    assert_received(server, b"GROUP example.group\r\nSTAT 42\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT 42\r\n")
 
 
 def test_stat_message_id_needs_no_group_and_does_not_select_an_article(
@@ -65,8 +65,8 @@ def test_stat_message_id_needs_no_group_and_does_not_select_an_article(
     assert identity == ArticleIdentity(0, "<article@example>")
     assert connection.selected_group is None
     assert connection.current_article is None
-    assert_received(server, b"STAT <article@example>\r\n")
     connection.close()
+    assert_received_exact(server, b"STAT <article@example>\r\n")
 
 
 def test_stat_accepts_maximum_length_protocol_message_id(
@@ -80,8 +80,8 @@ def test_stat_accepts_maximum_length_protocol_message_id(
     _response, identity = connection.stat(message_id.decode("ascii"))
 
     assert identity == ArticleIdentity(0, message_id.decode("ascii"))
-    assert_received(server, b"STAT " + message_id + b"\r\n")
     connection.close()
+    assert_received_exact(server, b"STAT " + message_id + b"\r\n")
 
 
 def test_message_id_form_preserves_existing_current_article(
@@ -171,8 +171,8 @@ def test_head_returns_only_dot_unstuffed_header_lines(
     assert b"".join(content) == (
         b"Subject: Example\r\nMessage-ID: <article.7@example>\r\n"
     )
-    assert_received(server, b"GROUP example.group\r\nHEAD 7\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nHEAD 7\r\n")
 
 
 def test_body_preserves_arbitrary_octets_and_dot_unstuffs_lines(
@@ -406,8 +406,8 @@ def test_article_commands_reject_invalid_line_limit_before_writing(
     assert connection._command("DATE").code == 111
     assert connection.closed is False
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")
 
 
 def test_connection_rejects_commands_until_article_content_is_consumed(
@@ -432,8 +432,8 @@ def test_connection_rejects_commands_until_article_content_is_consumed(
     assert b"".join(content) == b"body\r\n"
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nBODY\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nBODY\r\nDATE\r\n")
 
 
 def test_closing_unconsumed_article_content_invalidates_connection(
@@ -550,8 +550,8 @@ def test_article_commands_reject_invalid_requested_message_id_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize("article_number", [0, 2_147_483_648, -1, True])
@@ -572,8 +572,8 @@ def test_article_commands_reject_invalid_article_number_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP example.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")
 
 
 @pytest.mark.parametrize("method_name", ["article", "head", "body", "stat"])
@@ -593,8 +593,8 @@ def test_article_number_and_current_forms_require_selected_group_before_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 def test_valid_article_rejection_preserves_connection_and_current_article(
@@ -813,8 +813,8 @@ def test_next_moves_to_server_selected_noncontiguous_article_after_group(
     assert identity == expected
     assert connection.current_article == expected
     assert connection.selected_group == selected_group
-    assert_received(server, b"GROUP example.group\r\nNEXT\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nNEXT\r\n")
 
 
 def test_last_moves_to_server_selected_noncontiguous_article(
@@ -837,8 +837,8 @@ def test_last_moves_to_server_selected_noncontiguous_article(
     assert response == StatusResponse(223, b"11 <article.11@example> article found")
     assert identity == expected
     assert connection.current_article == expected
-    assert_received(server, b"GROUP example.group\r\nSTAT 30\r\nLAST\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT 30\r\nLAST\r\n")
 
 
 @pytest.mark.parametrize(
@@ -1008,14 +1008,14 @@ def test_navigation_invalid_state_rejection_clears_stale_cache(
     )
     with pytest.raises(ValueError, match=expected_error):
         getattr(connection, method_name)()
-    assert_received(
+    connection.close()
+    assert_received_exact(
         server,
         b"GROUP example.group\r\n"
         b"STAT 17\r\n"
         + method_name.upper().encode()
         + b"\r\nDATE\r\n",
     )
-    connection.close()
 
 
 @pytest.mark.parametrize("method_name", ["next", "last"])
@@ -1031,8 +1031,8 @@ def test_navigation_requires_selected_group_without_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"DATE\r\n")
     connection.close()
+    assert_received_exact(server, b"DATE\r\n")
 
 
 @pytest.mark.parametrize("method_name", ["next", "last"])
@@ -1053,8 +1053,8 @@ def test_navigation_rejects_known_empty_group_without_writing(
 
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
-    assert_received(server, b"GROUP empty.group\r\nDATE\r\n")
     connection.close()
+    assert_received_exact(server, b"GROUP empty.group\r\nDATE\r\n")
 
 
 def test_navigation_framing_failure_invalidates_connection_and_state(
@@ -1101,4 +1101,4 @@ def test_navigation_transport_failure_invalidates_connection_and_state(
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection.next()
-    assert_received(server, b"GROUP example.group\r\nSTAT 10\r\nNEXT\r\n")
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT 10\r\nNEXT\r\n")
