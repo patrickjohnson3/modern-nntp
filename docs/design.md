@@ -110,6 +110,8 @@ safely from a later response. This keeps memory use proportional to the
 longest received line rather than the complete article. Callers may also set
 `max_line_octets` on each retrieval; the optional bound is enforced while
 receiving a line, before an arbitrarily large logical line is materialized.
+Closing the stream or connection releases its backing iterator and retained
+line data even if the caller keeps the closed `ArticleContent` object.
 `STAT` shares article identity and targeting rules but has no content stream.
 
 Each connection owns a receive buffer and reads the socket in fixed-size

@@ -1,3 +1,4 @@
+import gc
 import socket
 import tracemalloc
 
@@ -399,6 +400,55 @@ def test_article_content_streams_large_body_without_accumulating_it(
     with pytest.raises(StopIteration):
         next(content)
     connection.close()
+
+
+@pytest.mark.parametrize("close_connection", [False, True])
+def test_closed_article_content_releases_last_line(
+    monkeypatch: pytest.MonkeyPatch, close_connection: bool
+) -> None:
+    line_octets = 1024 * 1024
+
+    def read_and_close() -> ArticleContent:
+        # Allocate after tracing starts, and release all caller/fixture references
+        # except the closed content object before measuring retained memory.
+        with monkeypatch.context() as patch:
+            scripted = use_scripted_socket(
+                patch,
+                b"200 server ready\r\n",
+                b"222 0 <article@example>\r\n",
+                b"x" * line_octets + b"\r\n.\r\n",
+            )
+            connection = connect("news.example")
+            _response, _identity, content = connection.body("<article@example>")
+            assert content is not None
+            assert len(next(content)) == line_octets + 2
+            if close_connection:
+                connection.close()
+            else:
+                content.close()
+            assert connection.closed is True
+            assert scripted.closed is True
+            assert scripted.sent == b"BODY <article@example>\r\n"
+            return content
+
+    already_tracing = tracemalloc.is_tracing()
+    if not already_tracing:
+        tracemalloc.start()
+    try:
+        gc.collect()
+        baseline = tracemalloc.get_traced_memory()[0]
+        content = read_and_close()
+        gc.collect()
+        retained = tracemalloc.get_traced_memory()[0] - baseline
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
+
+    # Allow generous overhead without permitting even one retained payload copy.
+    assert retained < line_octets // 4
+    with pytest.raises(ConnectionError, match="stream is closed"):
+        next(content)
+    content.close()
 
 
 def test_article_line_limit_accepts_exact_logical_size_and_dot_unstuffs(

@@ -175,8 +175,7 @@ class ArticleContent(Iterator[bytes]):
         if self._closed:
             return
         connection = self._connection
-        self._connection = None
-        self._closed = True
+        self._connection_closed()
         if connection is not None:
             connection.close()
 
@@ -194,6 +193,7 @@ class ArticleContent(Iterator[bytes]):
     def _connection_closed(self) -> None:
         self._connection = None
         self._closed = True
+        self._lines = iter(())
 
 
 class Connection:
