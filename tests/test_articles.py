@@ -1,4 +1,5 @@
 import socket
+import tracemalloc
 
 import pytest
 
@@ -312,9 +313,23 @@ def test_article_content_streams_large_body_without_accumulating_it(
     assert content is not None
 
     payload_line = b"x" * 8192
-    for _ in range(128):
-        server.sendall(payload_line + b"\r\n")
-        assert next(content) == payload_line + b"\r\n"
+    already_tracing = tracemalloc.is_tracing()
+    if not already_tracing:
+        tracemalloc.start()
+    try:
+        for index in range(128):
+            server.sendall(payload_line + b"\r\n")
+            assert next(content) == payload_line + b"\r\n"
+            if index == 15:
+                retained_after_warmup = tracemalloc.get_traced_memory()[0]
+        retained_after_reads = tracemalloc.get_traced_memory()[0]
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
+
+    # Measure before EOF so clearing a cache at exhaustion cannot hide retention.
+    # Allow 16 lines of overhead while consuming 112 more, without pinning object sizes.
+    assert retained_after_reads - retained_after_warmup < 16 * len(payload_line)
     server.sendall(b".\r\n")
     with pytest.raises(StopIteration):
         next(content)
