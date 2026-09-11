@@ -2,7 +2,7 @@ import socket
 
 import pytest
 
-from nntp import HeaderValue, ProtocolError, StatusResponse, connect
+from nntp import ArticleIdentity, HeaderValue, ProtocolError, StatusResponse, connect
 from tests._socket_helpers import assert_received_exact
 
 
@@ -231,31 +231,69 @@ def test_hdr_412_clears_stale_selection_but_keeps_connection_usable(
     connection.close()
 
 
-def test_hdr_current_420_clears_current_article_only(
+@pytest.mark.parametrize(
+    ("method_name", "success_code"), [("hdr", 225), ("xhdr", 221)]
+)
+def test_header_current_420_disables_cursor_until_article_is_selected(
     socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    success_code: int,
 ) -> None:
+    # RFC 3977 sections 8.5.2, 6.1.3, and 6.1.4: 420 invalidates the cursor.
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
-        b"211 1 10 10 example.group\r\n"
+        b"211 2 10 20 example.group\r\n"
         b"223 10 <article.10@example>\r\n"
         b"420 current article invalid\r\n"
-        b"111 20260814120000\r\n"
+        b"223 10 <article.10@example>\r\n"
+        + f"{success_code} headers follow\r\n".encode()
+        + b"10 selected subject\r\n.\r\n"
+        b"223 20 <article.20@example>\r\n"
+        b"223 10 <article.10@example>\r\n"
     )
     connection = connect("news.example")
     connection.group("example.group")
     connection.stat(10)
     selection = connection.selected_group
+    current = connection.current_article
+    header = getattr(connection, method_name)
 
-    response, values = connection.hdr("Subject")
+    response, values = header("Subject")
 
     assert response == StatusResponse(420, b"current article invalid")
     assert values == ()
     assert connection.selected_group == selection
     assert connection.current_article is None
-    assert connection._command("DATE").code == 111
+    assert connection.closed is False
     assert client.fileno() != -1
+    for navigate in (connection.next, connection.last):
+        with pytest.raises(ValueError, match="no current article is selected"):
+            navigate()
+    with pytest.raises(ValueError, match="no current article is selected"):
+        header("Subject")
+
+    response, identity = connection.stat(10)
+    assert response.code == 223
+    assert identity == current
+    response, values = header("Subject")
+    assert response.code == success_code
+    assert values == (HeaderValue(10, b"selected subject"),)
+    response, identity = connection.next()
+    assert response.code == 223
+    assert identity == ArticleIdentity(20, "<article.20@example>")
+    response, identity = connection.last()
+    assert response.code == 223
+    assert identity == current
+    assert connection.selected_group == selection
     connection.close()
+    header_command = method_name.upper().encode() + b" Subject\r\n"
+    assert_received_exact(
+        server,
+        b"GROUP example.group\r\nSTAT 10\r\n"
+        + header_command + b"STAT 10\r\n"
+        + header_command + b"NEXT\r\nLAST\r\n",
+    )
 
 
 @pytest.mark.parametrize(
@@ -488,33 +526,6 @@ def test_xhdr_412_clears_stale_selection_but_keeps_connection_usable(
     assert response == StatusResponse(412, b"no group selected")
     assert values == ()
     assert connection.selected_group is None
-    assert connection.current_article is None
-    assert connection._command("DATE").code == 111
-    assert client.fileno() != -1
-    connection.close()
-
-
-def test_xhdr_current_420_clears_current_article_only(
-    socket_pair: tuple[socket.socket, socket.socket],
-) -> None:
-    client, server = socket_pair
-    server.sendall(
-        b"200 server ready\r\n"
-        b"211 1 20 20 example.group\r\n"
-        b"223 20 <article.20@example>\r\n"
-        b"420 current article unavailable\r\n"
-        b"111 20260814120000\r\n"
-    )
-    connection = connect("news.example")
-    connection.group("example.group")
-    connection.stat(20)
-    selection = connection.selected_group
-
-    response, values = connection.xhdr("Newsgroups")
-
-    assert response == StatusResponse(420, b"current article unavailable")
-    assert values == ()
-    assert connection.selected_group == selection
     assert connection.current_article is None
     assert connection._command("DATE").code == 111
     assert client.fileno() != -1
