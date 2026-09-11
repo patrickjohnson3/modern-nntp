@@ -611,7 +611,7 @@ class Connection:
             raise TypeError("overview format must be OverviewFormat")
         _validate_overview_format(overview_format)
 
-        argument = _format_overview_target(target)
+        argument, target = _prepare_overview_target(target)
         response = self._command(keyword, argument)
         if response.code != 224:
             self._require_failure_response(response, keyword)
@@ -643,7 +643,7 @@ class Connection:
                     continue
                 try:
                     record = _parse_overview_record(line, additional_descriptors)
-                    if not _overview_target_contains(argument, record.article_number):
+                    if not _overview_target_contains(target, record.article_number):
                         raise ProtocolError(
                             "overview record article number is outside the request"
                         )
@@ -684,9 +684,10 @@ class Connection:
         field_argument = _format_header_field(
             field, allow_metadata=keyword == "HDR"
         )
-        argument, requested_message_id = _format_header_target(
+        argument, target = _prepare_header_target(
             target, allow_message_id=keyword == "HDR"
         )
+        requested_message_id = target if isinstance(target, str) else None
         if requested_message_id is None:
             if self.selected_group is None:
                 raise ValueError("no newsgroup is selected")
@@ -1534,11 +1535,11 @@ def _format_header_field(field: str, *, allow_metadata: bool) -> str:
     return field
 
 
-def _format_header_target(
+def _prepare_header_target(
     target: int | tuple[int, int | None] | str | None,
     *,
     allow_message_id: bool,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, int | tuple[int, int | None] | str | None]:
     if target is None:
         return None, None
     if isinstance(target, str):
@@ -1548,7 +1549,7 @@ def _format_header_target(
             )
         argument, message_id = _format_article_target(target)
         return argument, message_id
-    return _format_overview_target(target), None
+    return _prepare_overview_target(target)
 
 
 def _parse_header_value(
@@ -1579,9 +1580,7 @@ def _header_target_contains(
     if isinstance(target, str):
         return True
     if isinstance(target, tuple):
-        return _overview_target_contains(
-            _format_overview_target(target), article_number
-        )
+        return _overview_target_contains(target, article_number)
     if isinstance(target, int) and not isinstance(target, bool):
         return article_number == target
     return current_article is None or article_number == current_article.article_number
@@ -1676,9 +1675,13 @@ def _is_metadata_name(value: bytes) -> bool:
     return value.startswith(b":") and _is_header_name(value[1:])
 
 
-def _format_overview_target(target: int | tuple[int, int | None]) -> str:
+def _prepare_overview_target(
+    target: int | tuple[int, int | None],
+) -> tuple[str, int | tuple[int, int | None]]:
+    """Format the command argument and retain normalized numbers for row checks."""
     if isinstance(target, int) and not isinstance(target, bool):
-        return str(_validate_requested_article_number(target))
+        number = _validate_requested_article_number(target)
+        return str(number), number
     if not isinstance(target, tuple) or len(target) != 2:
         raise TypeError(
             "overview target must be an article number or a two-item range"
@@ -1687,9 +1690,9 @@ def _format_overview_target(target: int | tuple[int, int | None]) -> str:
     first, last = target
     first = _validate_requested_article_number(first)
     if last is None:
-        return f"{first}-"
+        return f"{first}-", (first, None)
     last = _validate_requested_article_number(last)
-    return f"{first}-{last}"
+    return f"{first}-{last}", (first, last)
 
 
 def _validate_requested_article_number(value: object) -> int:
@@ -1720,14 +1723,13 @@ def _validate_response_limit(value: int | None, name: str) -> int | None:
     return value
 
 
-def _overview_target_contains(target: str, article_number: int) -> bool:
-    first_octets, separator, last_octets = target.partition("-")
-    first = int(first_octets)
-    if not separator:
-        return article_number == first
-    return article_number >= first and (
-        not last_octets or article_number <= int(last_octets)
-    )
+def _overview_target_contains(
+    target: int | tuple[int, int | None], article_number: int
+) -> bool:
+    if isinstance(target, int):
+        return article_number == target
+    first, last = target
+    return article_number >= first and (last is None or article_number <= last)
 
 
 def _parse_article_number(value: bytes) -> int:

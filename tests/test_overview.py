@@ -373,8 +373,10 @@ def test_overview_rejects_non_string_format_field_before_writing(
     assert_received_exact(server, b"GROUP example.group\r\nDATE\r\n")
 
 
+@pytest.mark.parametrize("method_name", ["overview", "xover"])
 def test_overview_sends_open_ended_range(
     socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
 ) -> None:
     _client, server = socket_pair
     server.sendall(
@@ -387,11 +389,12 @@ def test_overview_sends_open_ended_range(
     connection = connect("news.example")
     connection.group("example.group")
 
-    _response, records = connection.overview((42, None), OVERVIEW_FORMAT)
+    _response, records = getattr(connection, method_name)((42, None), OVERVIEW_FORMAT)
 
     assert records[0].article_number == 42
     connection.close()
-    assert_received_exact(server, b"GROUP example.group\r\nOVER 42-\r\n")
+    keyword = b"OVER" if method_name == "overview" else b"XOVER"
+    assert_received_exact(server, b"GROUP example.group\r\n" + keyword + b" 42-\r\n")
 
 
 def test_overview_omits_absent_additional_fields(
@@ -707,16 +710,37 @@ def test_overview_rejects_malformed_additional_value(
     connection.close()
 
 
+@pytest.mark.parametrize("method_name", ["overview", "xover"])
 @pytest.mark.parametrize(
-    ("target", "records", "message"),
+    ("target", "argument", "records", "message"),
     [
         (
             (10, 12),
+            b"10-12",
             b"13\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n",
             "outside the request",
         ),
         (
             (10, 12),
+            b"10-12",
+            b"9\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n",
+            "outside the request",
+        ),
+        (
+            (10, None),
+            b"10-",
+            b"9\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n",
+            "outside the request",
+        ),
+        (
+            (12, 10),
+            b"12-10",
+            b"10\tSubject\tFrom\tDate\t<id@example>\t\t10\t1\r\n",
+            "outside the request",
+        ),
+        (
+            (10, 12),
+            b"10-12",
             (
                 b"11\tSubject\tFrom\tDate\t<a@example>\t\t10\t1\r\n"
                 b"10\tSubject\tFrom\tDate\t<b@example>\t\t10\t1\r\n"
@@ -727,7 +751,9 @@ def test_overview_rejects_malformed_additional_value(
 )
 def test_overview_rejects_records_inconsistent_with_requested_range(
     socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
     target: tuple[int, int | None],
+    argument: bytes,
     records: bytes,
     message: str,
 ) -> None:
@@ -735,17 +761,34 @@ def test_overview_rejects_records_inconsistent_with_requested_range(
     server.sendall(
         b"200 server ready\r\n"
         b"211 2 10 12 example.group\r\n"
+        b"223 10 <id@example>\r\n"
         b"224 overview follows\r\n"
         + records
         + b".\r\n"
+        b"223 10 <id@example>\r\n"
     )
     connection = connect("news.example")
     connection.group("example.group")
+    connection.stat(10)
+    selection = connection.selected_group
+    current = connection.current_article
 
     with pytest.raises(ProtocolError, match=message):
-        connection.overview(target, OVERVIEW_FORMAT)
+        getattr(connection, method_name)(target, OVERVIEW_FORMAT)
 
+    assert connection.selected_group == selection
+    assert connection.current_article == current
+    assert connection.closed is False
+    response, identity = connection.stat()
+    assert response.code == 223
+    assert identity == current
     connection.close()
+    keyword = b"OVER" if method_name == "overview" else b"XOVER"
+    assert_received_exact(
+        server,
+        b"GROUP example.group\r\nSTAT 10\r\n"
+        + keyword + b" " + argument + b"\r\nSTAT\r\n",
+    )
 
 
 @pytest.mark.parametrize("status", [423, 503])

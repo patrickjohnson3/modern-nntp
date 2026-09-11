@@ -45,6 +45,54 @@ def test_hdr_parses_range_values_as_bytes_and_preserves_state(
     )
 
 
+@pytest.mark.parametrize(
+    ("method_name", "success_code"), [("hdr", 225), ("xhdr", 221)]
+)
+@pytest.mark.parametrize("last", [109, None], ids=["bounded", "open-ended"])
+def test_header_range_normalization_does_not_repeat_for_response_rows(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    success_code: int,
+    last: int | None,
+) -> None:
+    conversions: list[int] = []
+
+    class ArticleNumber(int):
+        def __int__(self) -> int:
+            value = super().__int__()
+            conversions.append(value)
+            return value
+
+    _client, server = socket_pair
+    numbers = range(10, 110)
+    server.sendall(
+        b"200 server ready\r\n211 100 10 109 example.group\r\n"
+        + f"{success_code} headers follow\r\n".encode()
+        + b"".join(f"{number} subject\r\n".encode() for number in numbers)
+        + b".\r\n111 20260814120000\r\n"
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+
+    response, values = getattr(connection, method_name)(
+        "Subject", (ArticleNumber(10), None if last is None else ArticleNumber(last))
+    )
+
+    assert response.code == success_code
+    assert values == tuple(HeaderValue(number, b"subject") for number in numbers)
+    # Request preparation should depend on the endpoints, not the number of rows.
+    assert conversions == ([10] if last is None else [10, last])
+    assert connection._command("DATE").code == 111
+    assert connection.closed is False
+    connection.close()
+    argument = "10-" if last is None else "10-109"
+    assert_received_exact(
+        server,
+        b"GROUP example.group\r\n"
+        + f"{method_name.upper()} Subject {argument}\r\nDATE\r\n".encode(),
+    )
+
+
 def test_hdr_message_id_needs_no_group_and_accepts_zero_article_number(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
@@ -111,12 +159,23 @@ def test_hdr_current_article_uses_confirmed_group_current_state(
 @pytest.mark.parametrize(
     ("method_name", "success_code"), [("hdr", 225), ("xhdr", 221)]
 )
-@pytest.mark.parametrize("target", [10, None], ids=["single", "confirmed-current"])
+@pytest.mark.parametrize(
+    ("target", "argument"),
+    [
+        (10, b" 10"),
+        (None, b""),
+        ((10, 10), b" 10-10"),
+        ((12, None), b" 12-"),
+        ((12, 10), b" 12-10"),
+    ],
+    ids=["single", "confirmed-current", "above-upper", "below-open", "reversed"],
+)
 def test_header_success_for_wrong_article_drains_block_and_preserves_session(
     socket_pair: tuple[socket.socket, socket.socket],
     method_name: str,
     success_code: int,
-    target: int | None,
+    target: int | tuple[int, int | None] | None,
+    argument: bytes,
 ) -> None:
     # RFC 3977 section 8.5.2; legacy XHDR follows RFC 2980 section 2.6.
     client, server = socket_pair
@@ -145,7 +204,6 @@ def test_header_success_for_wrong_article_drains_block_and_preserves_session(
     assert response.code == 223
     assert identity == current
     connection.close()
-    argument = b" 10" if target is not None else b""
     assert_received_exact(
         server,
         b"GROUP example.group\r\nSTAT 10\r\n"
@@ -302,6 +360,7 @@ def test_header_current_420_disables_cursor_until_article_is_selected(
         (b"not-a-number value\r\n", "invalid syntax"),
         (b"0 value\r\n", "out of range"),
         (b"10 value\twith-tab\r\n", "contains a tab"),
+        (b"9 outside\r\n", "outside the request"),
         (b"13 outside\r\n", "outside the request"),
         (b"10 first\r\n10 duplicate\r\n", "duplicate article number"),
         (b"", "contains no values"),
