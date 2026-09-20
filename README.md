@@ -74,8 +74,8 @@ protocol input and transport failures raise exceptions. Status commentary,
 overview values, and article content remain `bytes`; RFC-defined identifiers
 such as group names, capability tokens, and article Message-IDs are `str`.
 After catching an error, callers can inspect the read-only `Connection.closed`
-property to learn whether the client closed or invalidated the connection.
-It does not predict an undetected remote disconnect.
+property to learn whether the client closed, invalidated, or aborted the
+connection. It does not predict an undetected remote disconnect.
 
 ### Upgrade an existing connection
 
@@ -100,6 +100,67 @@ connection, subsequent unauthenticated traffic remains in plaintext. This
 example stops on rejection. A failed TLS handshake or malformed response instead
 closes the connection. Authentication still requires TLS unless you explicitly
 pass `allow_insecure=True`.
+
+### Interrupt an established connection
+
+`Connection.abort() -> None` permanently invalidates an established connection
+and wakes blocked transport I/O. It is the only operation intended to be called
+from another thread while the owning thread uses the connection. Commands,
+article iteration, `close()`, and `quit()` remain single-owner operations.
+
+An interrupted operation raises built-in `ConnectionAbortedError`, a subclass
+of `ConnectionError`. An interrupted POST exchange instead raises `PostError`
+with `ConnectionAbortedError` as its cause and preserves
+`transmission_may_have_begun`. Calling `post()` on an already-aborted connection
+raises `ConnectionAbortedError` directly, before an exchange begins, like its
+existing closed-connection precondition. The exception type can also describe an
+operating-system connection abort; it does not uniquely identify application
+cancellation. An unfinished article stream raises on interruption rather than
+ending normally with truncated content, including on later calls to `next()`.
+
+For an application that already runs work in a thread, keep cleanup in that
+worker and call `abort()` from the controller:
+
+```python
+from nntp import Connection
+
+
+def read_article(client: Connection, message_id: str) -> bytes:
+    # Run in the owning worker; propagate success or failure to the application.
+    try:
+        response, identity, content = client.article(message_id)
+        if content is None:
+            raise RuntimeError(f"ARTICLE rejected with status {response.code}")
+        with content:
+            return b"".join(content)
+    finally:
+        client.close()
+
+
+# In the controller, when cancelling an already-running worker:
+client.abort()
+worker.join()  # The application owns this worker and its result/error handling.
+```
+
+After `abort()` returns, `closed` is true and the connection cannot be reused.
+Abort does not send `QUIT`, wait for the worker, or close the descriptor itself.
+The owner performs physical cleanup; if no operation is running, or an article
+stream is suspended, its owner must still call `close()`. Repeated abort and
+abort after close are harmless. Do not call `close()` or `quit()` concurrently
+to attempt cancellation.
+
+Completion and abort have a synchronized ordering point. A result, yielded
+line, or normal stream exhaustion that completed before abort was accepted may
+still reach the caller. If abort wins, the operation raises instead of
+publishing success. Bytes already yielded cannot be retracted, and abort does
+not undo server-side effects or imply that a posted article was not accepted.
+
+The guarantee starts after `connect()` or `connect_tls()` returns. DNS, TCP
+connection establishment, implicit TLS negotiation, and the greeting wait
+cannot be interrupted through `abort()`. Use finite timeouts and discard stale
+connection results in the application; a socket timeout is not an overall DNS
+or connection-establishment deadline. Abort also does not immediately interrupt
+CPU-bound work such as validation of caller-provided article bytes.
 
 ## Public API
 
@@ -138,8 +199,8 @@ grammar before sending a command.
 
 ## Supported operations
 
-- greeting validation, orderly `QUIT`, deterministic close, and context-manager
-  ownership;
+- greeting validation, orderly `QUIT`, deterministic close, context-manager
+  ownership, and terminal cross-thread `abort()`;
 - `CAPABILITIES`, `LIST ACTIVE`, `GROUP`, `LIST OVERVIEW.FMT`, and `OVER`;
 - standardized `HDR`, plus explicit `XHDR` and `XOVER` compatibility methods;
 - `STAT`, `HEAD`, `BODY`, `ARTICLE`, `NEXT`, and `LAST`;
@@ -190,8 +251,8 @@ legacy server uses either RFC 2980 no-match response form.
 ## Deliberate non-goals
 
 There is no async API, `nntplib` compatibility layer, SASL, automatic reconnect,
-article/MIME decoding, threading, subscription or unread state, persistence,
-posting queue, server implementation, or feed protocol.
+article/MIME decoding, worker-thread management, subscription or unread state,
+persistence, posting queue, server implementation, or feed protocol.
 
 ## Development checks
 

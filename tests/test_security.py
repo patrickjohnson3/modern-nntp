@@ -133,8 +133,17 @@ def recorded_tls_context(
     wrapped: list[ssl.SSLSocket] = []
     original_wrap = context.wrap_socket
 
-    def wrap_socket(sock: socket.socket, *, server_hostname: str) -> ssl.SSLSocket:
-        tls_sock = original_wrap(sock, server_hostname=server_hostname)
+    def wrap_socket(
+        sock: socket.socket,
+        *,
+        server_hostname: str,
+        do_handshake_on_connect: bool = True,
+    ) -> ssl.SSLSocket:
+        tls_sock = original_wrap(
+            sock,
+            server_hostname=server_hostname,
+            do_handshake_on_connect=do_handshake_on_connect,
+        )
         wrapped.append(tls_sock)
         return tls_sock
 

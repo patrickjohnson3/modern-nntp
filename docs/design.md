@@ -38,7 +38,8 @@ The implementation should have one clear path for each of these operations:
 5. upgrade the connection to TLS when requested;
 6. authenticate directly with `AUTHINFO USER` / `AUTHINFO PASS`; and
 7. post one caller-formed article with direct outbound multiline framing; and
-8. request orderly shutdown with `QUIT` or invalidate it after I/O failure.
+8. request orderly shutdown with `QUIT` or invalidate it after I/O failure or
+   an explicit abort.
 
 Protocol state belongs to the session. Selected group/article state and cached
 capabilities change only after a successful server response. Once framing is
@@ -200,19 +201,73 @@ Connection ownership must be explicit. A client that opens a socket closes it,
 supports deterministic cleanup through a context manager, and remains safe to
 close more than once. `quit()` is the explicit protocol operation for orderly
 shutdown; `close()` and context-manager cleanup send no NNTP command. Its
-read-only `closed` property derives from the owned socket reference, which is
-cleared by every explicit close and existing fatal invalidation path; it does
-not add a second lifecycle flag or proactively test remote-peer liveness.
-Thread safety is not promised; callers may use separate clients in separate
-threads.
+read-only `closed` property reports local unusability, including abort before
+the owner has released the socket. It does not test remote-peer liveness.
+
+## Ownership and interruption
+
+Ordinary commands, response iteration, `close()`, and `quit()` have one owner
+at a time. `Connection.abort() -> None` is the sole operation supported from
+another thread while that owner is active. It permanently abandons an
+established connection, including any active STARTTLS negotiation, and wakes
+blocked transport I/O. It does not cancel only one command, resynchronize the
+stream, or permit reuse. Repeated calls and calls after close are harmless.
+
+Abort sets a persistent lifecycle flag and shuts down the published socket
+under a short lifecycle lock. The aborting thread never clears the receive
+buffer, changes protocol state, replaces response generators, or marks an
+article complete. Transport shutdown uses the base socket operation even for
+TLS, avoiding `SSLSocket.shutdown()`'s mutation of its SSL object during a
+worker's SSL call. Socket handoff, abort acceptance, and operation completion
+are synchronized; blocking reads, writes, handshakes, and worker joins run
+outside the lock.
+
+Logical invalidation is immediate: `closed` is true and authentication and
+selection properties no longer describe a live session. Physical descriptor,
+buffer, iterator, and protocol-state cleanup remains with the owner. Its
+failure path closes the transport. An idle connection or suspended article
+stream still needs owner-side `close()`; shutdown alone does not release its
+descriptor. Applications should retain `finally: client.close()` or equivalent
+context-manager ownership, and coordinate worker termination themselves.
+
+The worker checks for abort at I/O and protocol-transition boundaries and
+before committing results, session state, yielded lines, or normal stream
+exhaustion. Checks apply to already-buffered responses as well as socket reads.
+If abort wins the synchronized completion race, the operation raises built-in
+`ConnectionAbortedError`. If completion wins, the completed outcome may still
+return after abort; the connection is nevertheless unusable. An unfinished
+`ArticleContent` retains its interrupted outcome on later `next()` calls,
+rather than converting interruption to `StopIteration`. A stream that already
+completed stays exhausted, and previously returned bytes remain with callers.
+
+An interrupted POST exchange retains its `PostError` contract, with
+`ConnectionAbortedError` as the cause. Calling `post()` on an already-aborted
+connection raises `ConnectionAbortedError` directly at its precondition, before
+an exchange begins. An abort observed before the first article-write attempt leaves
+`transmission_may_have_begun` false; after that attempt it remains conservatively
+true. No cancellation result establishes whether the server accepted an
+article. Transport interruption is normalized independently of platform errno;
+the built-in exception may also denote an operating-system connection abort,
+so applications retain their own cancellation intent. Caller errors and
+process-control exceptions are not recategorized as cancellation.
+
+Connection establishment is outside this contract: the factories expose no
+connection until DNS, TCP setup, implicit TLS when requested, and greeting
+validation finish. Finite socket timeouts do not impose an overall DNS or
+multi-address establishment deadline. Applications decide how to discard and
+close a connection returned after its result became stale. Abort does not
+promise immediate interruption of CPU-bound validation or application work.
+The library creates no workers and owns no cancellation policy or retry policy.
 
 ## Security
 
 TLS uses `ssl.SSLContext` with certificate and hostname verification enabled by
 default. `connect_tls()` wraps the newly opened socket before reading the
-normal NNTP greeting; `STARTTLS` directly replaces the socket owned by
-`Connection` after a successful handshake. Neither introduces a separate
-transport layer. A caller-supplied context is accepted as an explicit
+normal NNTP greeting; `STARTTLS` wraps without an automatic handshake and
+publishes the wrapped transport under lifecycle synchronization before
+handshaking outside it. TLS success is committed only if abort has not won;
+an aborted handshake cannot resurrect a usable connection. Neither introduces
+a separate transport layer. A caller-supplied context is accepted as an explicit
 TLS-policy choice. Implicit-TLS handshake or greeting failure deterministically
 closes the owned transport. After a server accepts STARTTLS, any negotiation
 failure closes the connection, and a successful negotiation clears selected
@@ -244,6 +299,13 @@ are not deterministic.
 TLS and authentication integration tests use a locally controlled peer and
 remain deterministic. Public-server smoke tests are manual checks and do not
 belong in the normal test suite.
+
+Interruption tests use real local sockets to prove that transport shutdown
+wakes blocked plaintext and TLS I/O. Events or barriers select races at
+protocol transitions, response completion, and TLS handoff; mocks must not
+replace the I/O whose wakeup is being tested. Tests assert normalized exception
+categories, terminal session state, incomplete-stream failure, and eventual
+owner-side resource release without requiring an operating-system errno.
 
 ## Decision rule
 

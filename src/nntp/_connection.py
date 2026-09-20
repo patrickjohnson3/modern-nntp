@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import socket
 import ssl
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import Lock
 from types import TracebackType
 
 from ._response import (
@@ -140,9 +142,11 @@ class ArticleContent(Iterator[bytes]):
             sock,
             connection._receive_buffer,
             max_line_octets=max_line_octets,
+            check_aborted=connection._check_aborted,
         )
         self._complete = False
         self._closed = False
+        self._aborted = False
 
     def __iter__(self) -> ArticleContent:
         return self
@@ -151,6 +155,8 @@ class ArticleContent(Iterator[bytes]):
         if self._closed:
             if self._complete:
                 raise StopIteration
+            if self._aborted:
+                raise ConnectionAbortedError("connection aborted")
             raise ConnectionError("article content stream is closed")
 
         connection = self._connection
@@ -158,26 +164,31 @@ class ArticleContent(Iterator[bytes]):
             raise ConnectionError("article content stream is closed")
 
         try:
+            connection._check_aborted()
             line = next(self._lines)
         except StopIteration:
-            self._complete = True
-            self._closed = True
-            self._connection = None
-            connection._finish_article_content(self)
+            with connection._completion():
+                self._complete = True
+                self._closed = True
+                self._connection = None
+                connection._finish_article_content(self)
             raise
-        except BaseException:
-            connection.close()
+        except BaseException as exc:
+            connection._close_after_failure(exc)
             raise
-        return line + b"\r\n"
+        result = line + b"\r\n"
+        with connection._completion():
+            return result
 
     def close(self) -> None:
         """Finish ownership; abandoning unread framing closes the connection."""
         if self._closed:
             return
         connection = self._connection
-        self._connection_closed()
         if connection is not None:
             connection.close()
+        else:
+            self._connection_closed()
 
     def __enter__(self) -> ArticleContent:  # noqa: PYI034 -- Python 3.10 lacks Self.
         return self
@@ -190,9 +201,10 @@ class ArticleContent(Iterator[bytes]):
     ) -> None:
         self.close()
 
-    def _connection_closed(self) -> None:
+    def _connection_closed(self, *, aborted: bool = False) -> None:
         self._connection = None
         self._closed = True
+        self._aborted = aborted
         self._lines = iter(())
 
 
@@ -208,6 +220,8 @@ class Connection:
         max_response_lines: int | None = _DEFAULT_MAX_RESPONSE_LINES,
         max_response_octets: int | None = _DEFAULT_MAX_RESPONSE_OCTETS,
     ) -> None:
+        self._lifecycle_lock = Lock()
+        self._aborted = False
         self._socket: socket.socket | None = sock
         self._receive_buffer = bytearray()
         self._article_content: ArticleContent | None = None
@@ -238,25 +252,73 @@ class Connection:
     @property
     def closed(self) -> bool:
         """Whether this connection has been closed or invalidated locally."""
-        return self._socket is None
+        with self._lifecycle_lock:
+            return self._aborted or self._socket is None
 
     @property
     def selected_group(self) -> GroupSelection | None:
         """The currently selected group, if known."""
-        return self._selected_group
+        with self._lifecycle_lock:
+            return None if self._aborted else self._selected_group
 
     @property
     def current_article(self) -> ArticleIdentity | None:
         """The server's current article, if known."""
-        return self._current_article
+        with self._lifecycle_lock:
+            return None if self._aborted else self._current_article
 
     @property
     def authenticated(self) -> bool:
         """Whether AUTHINFO authentication has succeeded in this session."""
-        return self._authenticated
+        with self._lifecycle_lock:
+            return not self._aborted and self._authenticated
+
+    def abort(self) -> None:
+        """Permanently interrupt an established connection from any thread.
+
+        Wake transport I/O without touching protocol or iterator state. The
+        owner must still close the connection; this method does not join it.
+        """
+        with self._lifecycle_lock:
+            if self._aborted or self._socket is None:
+                return
+            self._aborted = True
+            try:
+                # SSLSocket.shutdown() mutates _sslobj. Only shut down the OS
+                # transport here; the owner retains all SSL/parser cleanup.
+                socket.socket.shutdown(self._socket, socket.SHUT_RDWR)
+            except OSError:
+                # The peer may already have disconnected. Invalidation sticks.
+                pass
+
+    def _check_aborted(self) -> None:
+        """Owner-side checkpoint, including cleanup after an accepted abort."""
+        with self._lifecycle_lock:
+            aborted = self._aborted
+        if aborted:
+            self.close()
+            raise ConnectionAbortedError("connection aborted")
+
+    @contextmanager
+    def _completion(self) -> Iterator[None]:
+        """Order a short state/result commit against abort; never block on I/O."""
+        try:
+            with self._lifecycle_lock:
+                if self._aborted:
+                    raise ConnectionAbortedError("connection aborted")
+                yield
+        except ConnectionAbortedError:
+            self.close()
+            raise
+
+    def _close_after_failure(self, exc: BaseException) -> None:
+        self.close()
+        if isinstance(exc, (OSError, ProtocolError)):
+            self._check_aborted()
 
     def _command(self, keyword: str, *arguments: str) -> StatusResponse:
         """Send one command and receive its initial response line."""
+        self._check_aborted()
         if isinstance(keyword, str) and keyword.upper() == "AUTHINFO":
             raise ValueError("AUTHINFO must be sent with authenticate()")
         if isinstance(keyword, str) and keyword.upper() == "POST":
@@ -271,6 +333,7 @@ class Connection:
         Valid server outcomes are returned; execution failures raise
         :class:`PostError` with the article-transmission boundary.
         """
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
         _validate_post_article(article)
@@ -279,42 +342,54 @@ class Connection:
         # data must not be sent unless the server explicitly requests it.
         if self._article_content is not None:
             raise RuntimeError("article content has not been fully consumed")
+        transmission_started = False
         try:
             initial = self._send_command_line(b"POST\r\n")
             if initial.code != 340 and initial.classification.value not in (4, 5):
                 self.close()
+                self._check_aborted()
                 raise ProtocolError(
                     f"unexpected POST initial response status {initial.code}"
                 )
-        except Exception as exc:
-            raise PostError(transmission_may_have_begun=False) from exc
+            if initial.code != 340:
+                with self._completion():
+                    return initial, None
 
-        if initial.code != 340:
-            return initial, None
-
-        sock = self._socket
-        if sock is None:  # pragma: no cover - status 340 cannot close it.
-            raise ConnectionError("connection is closed")
-        try:
+            self._check_aborted()
+            sock = self._socket
+            if sock is None:  # pragma: no cover - status 340 cannot close it.
+                raise ConnectionError("connection is closed")
+            transmission_started = True
             _send_post_article(sock, article)
-            final = _receive_status_response(sock, self._receive_buffer)
+            final = _receive_status_response(
+                sock, self._receive_buffer, check_aborted=self._check_aborted
+            )
             if final.code != 240 and final.classification.value not in (4, 5):
                 self.close()
+                self._check_aborted()
                 raise ProtocolError(
                     f"unexpected POST final response status {final.code}"
                 )
+            self._check_aborted()
+            if final.code == 400:
+                self.close()
+            with self._completion():
+                return initial, final
         except Exception as exc:
             # Once any article octet may have been sent, only the final status
             # can re-establish framing. A failed exchange is not recoverable.
-            self.close()
-            raise PostError(transmission_may_have_begun=True) from exc
+            try:
+                self._close_after_failure(exc)
+            except ConnectionAbortedError as aborted:
+                raise PostError(
+                    transmission_may_have_begun=transmission_started
+                ) from aborted
+            raise PostError(
+                transmission_may_have_begun=transmission_started
+            ) from exc
         except BaseException:
             self.close()
             raise
-
-        if final.code == 400:
-            self.close()
-        return initial, final
 
     def authenticate(
         self,
@@ -324,6 +399,7 @@ class Connection:
         allow_insecure: bool = False,
     ) -> StatusResponse:
         """Authenticate with exact bytes or UTF-8 text, requiring TLS by default."""
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
         if self._authenticated:
@@ -353,17 +429,23 @@ class Connection:
         response = self._send_command_line(user_line)
 
         if response.code == 281:
-            self._authenticated = True
-            return _redact_authinfo_response(response)
+            result = _redact_authinfo_response(response)
+            with self._completion():
+                self._authenticated = True
+                return result
         if response.code == 381:
+            self._check_aborted()
             if password_line is None:
                 raise ValueError("server requires a password but none was supplied")
             response = self._send_command_line(password_line)
             if response.code == 281:
-                self._authenticated = True
-                return _redact_authinfo_response(response)
+                result = _redact_authinfo_response(response)
+                with self._completion():
+                    self._authenticated = True
+                    return result
             if response.code == 381:
                 self.close()
+                self._check_aborted()
                 raise ProtocolError("invalid AUTHINFO PASS response status 381")
             return self._handle_authinfo_failure(response, "PASS")
         return self._handle_authinfo_failure(response, "USER")
@@ -372,6 +454,7 @@ class Connection:
         self, context: ssl.SSLContext | None = None
     ) -> StatusResponse:
         """Upgrade this established plaintext connection to TLS."""
+        self._check_aborted()
         sock = self._socket
         if sock is None:
             raise ConnectionError("connection is closed")
@@ -390,43 +473,54 @@ class Connection:
             # generic authentication/security responses for STARTTLS.
             if response.code in (480, 483):
                 self.close()
+                self._check_aborted()
                 raise ProtocolError(
                     f"invalid STARTTLS response status {response.code}"
                 )
             if response.classification.value not in (4, 5):
                 self.close()
+                self._check_aborted()
                 raise ProtocolError(
                     f"unexpected STARTTLS response status {response.code}"
                 )
-            return response
+            with self._completion():
+                return response
 
         # RFC 4642 section 2.2.2 starts TLS with the first octet after the
         # 382 response CRLF. Any buffered octet here is therefore invalid
         # plaintext, not post-handshake NNTP data that may be carried forward.
         if self._receive_buffer:
             self.close()
+            self._check_aborted()
             raise ProtocolError("plaintext data follows STARTTLS response")
 
         try:
             # RFC 8143 sections 3.3 and A.5 require SNI and verification
             # against the hostname originally used to open the connection.
-            tls_sock = tls_context.wrap_socket(sock, server_hostname=self._host)
-        except BaseException:
+            with self._completion():
+                tls_sock = tls_context.wrap_socket(
+                    sock, server_hostname=self._host, do_handshake_on_connect=False
+                )
+                self._socket = tls_sock
+            # Publish the actual transport before the blocking handshake, so
+            # abort never targets the detached pre-TLS socket.
+            self._check_aborted()
+            tls_sock.do_handshake()
+        except BaseException as exc:
             # After 382, RFC 4642 section 2.2.2 makes a failed handshake fatal;
             # continuing plaintext could expose data to an indeterminate peer.
-            self.close()
+            self._close_after_failure(exc)
             raise
 
-        self._socket = tls_sock
         self._receive_buffer.clear()
-        self._tls_active = True
-        self._authenticated = False
-        # A successful handshake resets NNTP to immediately after the greeting.
-        # Capabilities are not cached, so only selection state needs clearing.
-        self._selected_group = None
-        self._current_article = None
-        self._current_article_valid = False
-        return response
+        with self._completion():
+            self._tls_active = True
+            self._authenticated = False
+            # A successful handshake resets NNTP to immediately after greeting.
+            self._selected_group = None
+            self._current_article = None
+            self._current_article_valid = False
+            return response
 
     def capabilities(
         self,
@@ -435,17 +529,25 @@ class Connection:
         response = self._command("CAPABILITIES")
         if response.code != 101:
             self._require_failure_response(response, "CAPABILITIES")
-            return response, {}
+            with self._completion():
+                return response, {}
 
         body = self._read_multiline()
-        return response, _parse_capability_list(body)
+        try:
+            capabilities = _parse_capability_list(body)
+        except ProtocolError:
+            self._check_aborted()
+            raise
+        with self._completion():
+            return response, capabilities
 
     def list_active(self) -> tuple[StatusResponse, tuple[ActiveGroup, ...]]:
         """Request and parse the server's active newsgroup list."""
         response = self._command("LIST", "ACTIVE")
         if response.code != 215:
             self._require_failure_response(response, "LIST ACTIVE")
-            return response, ()
+            with self._completion():
+                return response, ()
 
         sock = self._socket
         if sock is None:  # pragma: no cover - a 215 response cannot close it.
@@ -467,16 +569,20 @@ class Connection:
                     groups.clear()
                 else:
                     groups.append(group)
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            self._close_after_failure(exc)
             raise
 
+        self._check_aborted()
         if parse_error is not None:
             raise parse_error
-        return response, tuple(groups)
+        result = tuple(groups)
+        with self._completion():
+            return response, result
 
     def group(self, name: str) -> tuple[StatusResponse, GroupSelection | None]:
         """Select a newsgroup and return its server-reported summary."""
+        self._check_aborted()
         if not isinstance(name, str):
             raise TypeError("newsgroup name must be str")
         try:
@@ -489,22 +595,23 @@ class Connection:
         response = self._command("GROUP", name)
         if response.code != 211:
             self._require_failure_response(response, "GROUP")
-            return response, None
+            with self._completion():
+                return response, None
 
         try:
             selection = _parse_group_selection(response.remainder)
-        except ProtocolError:
+        except ProtocolError as exc:
             # RFC 3977 section 6.1.1 says 211 changes server-side selection.
             # An invalid 211 would leave local state unknowably out of sync.
-            self.close()
+            self._close_after_failure(exc)
             raise
 
-        self._selected_group = selection
-        # GROUP resets the server's current article, but its 211 response does
-        # not identify that article reliably for every legal empty-group form.
-        self._current_article = None
-        self._current_article_valid = selection.estimated_count != 0
-        return response, selection
+        with self._completion():
+            self._selected_group = selection
+            # GROUP resets the current article without identifying it.
+            self._current_article = None
+            self._current_article_valid = selection.estimated_count != 0
+            return response, selection
 
     def article(
         self,
@@ -560,10 +667,17 @@ class Connection:
         response = self._command("LIST", "OVERVIEW.FMT")
         if response.code != 215:
             self._require_failure_response(response, "LIST OVERVIEW.FMT")
-            return response, None
+            with self._completion():
+                return response, None
 
         body = self._read_multiline()
-        return response, _parse_overview_format(body)
+        try:
+            overview_format = _parse_overview_format(body)
+        except ProtocolError:
+            self._check_aborted()
+            raise
+        with self._completion():
+            return response, overview_format
 
     def overview(
         self,
@@ -603,9 +717,10 @@ class Connection:
         target: int | tuple[int, int | None],
         overview_format: OverviewFormat,
     ) -> tuple[StatusResponse, tuple[OverviewRecord, ...]]:
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
-        if self.selected_group is None:
+        if self._selected_group is None:
             raise ValueError("no newsgroup is selected")
         if not isinstance(overview_format, OverviewFormat):
             raise TypeError("overview format must be OverviewFormat")
@@ -617,11 +732,12 @@ class Connection:
             self._require_failure_response(response, keyword)
             # RFC 3977 section 8.3.2: 412 confirms that the server no longer
             # has a valid selected group, even if local state said otherwise.
-            if response.code == 412:
-                self._selected_group = None
-                self._current_article = None
-                self._current_article_valid = False
-            return response, ()
+            with self._completion():
+                if response.code == 412:
+                    self._selected_group = None
+                    self._current_article = None
+                    self._current_article_valid = False
+                return response, ()
 
         sock = self._socket
         if sock is None:  # pragma: no cover - a 224 response cannot close it.
@@ -659,17 +775,20 @@ class Connection:
                 else:
                     records.append(record)
                     previous_number = record.article_number
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            self._close_after_failure(exc)
             raise
 
+        self._check_aborted()
         if parse_error is not None:
             raise parse_error
         if not records:
             # Standards-based OVER requires 423 and legacy XOVER defines 420
             # when a range has no articles; neither permits an empty success.
             raise ProtocolError(f"successful {keyword} response contains no records")
-        return response, tuple(records)
+        result = tuple(records)
+        with self._completion():
+            return response, result
 
     def _header_values_command(
         self,
@@ -678,6 +797,7 @@ class Connection:
         field: str,
         target: int | tuple[int, int | None] | str | None,
     ) -> tuple[StatusResponse, tuple[HeaderValue, ...]]:
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
 
@@ -689,7 +809,7 @@ class Connection:
         )
         requested_message_id = target if isinstance(target, str) else None
         if requested_message_id is None:
-            if self.selected_group is None:
+            if self._selected_group is None:
                 raise ValueError("no newsgroup is selected")
             if target is None and not self._current_article_valid:
                 raise ValueError("no current article is selected")
@@ -701,14 +821,15 @@ class Connection:
         )
         if response.code != success_code:
             self._require_failure_response(response, keyword)
-            if response.code == 412:
-                self._selected_group = None
-                self._current_article = None
-                self._current_article_valid = False
-            elif response.code == 420 and target is None:
-                self._current_article = None
-                self._current_article_valid = False
-            return response, ()
+            with self._completion():
+                if response.code == 412:
+                    self._selected_group = None
+                    self._current_article = None
+                    self._current_article_valid = False
+                elif response.code == 420 and target is None:
+                    self._current_article = None
+                    self._current_article_valid = False
+                return response, ()
 
         sock = self._socket
         if sock is None:  # pragma: no cover - success cannot close the socket.
@@ -750,7 +871,7 @@ class Connection:
                         )
                     if (
                         requested_message_id is not None
-                        and self.selected_group is None
+                        and self._selected_group is None
                         and value.article_number != 0
                     ):
                         raise ProtocolError(
@@ -759,7 +880,7 @@ class Connection:
                     if not _header_target_contains(
                         target,
                         value.article_number,
-                        current_article=self.current_article,
+                        current_article=self._current_article,
                     ):
                         raise ProtocolError(
                             f"{keyword} response article number is outside the request"
@@ -770,26 +891,31 @@ class Connection:
                 else:
                     values.append(value)
                     seen_numbers.add(value.article_number)
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            self._close_after_failure(exc)
             raise
 
+        self._check_aborted()
         if parse_error is not None:
             raise parse_error
         if not values:
             # RFC 2980 section 2.6 also records deployed XHDR servers that
             # return 221 followed immediately by the multiline terminator.
             if keyword == "XHDR":
-                return response, ()
+                with self._completion():
+                    return response, ()
             raise ProtocolError(f"successful {keyword} response contains no values")
         if not isinstance(target, tuple) and len(values) != 1:
             raise ProtocolError(
                 f"successful {keyword} response contains multiple values"
             )
-        return response, tuple(values)
+        result = tuple(values)
+        with self._completion():
+            return response, result
 
     def _read_multiline(self) -> bytes:
         """Read and dot-unstuff one complete multiline response body."""
+        self._check_aborted()
         sock = self._socket
         if sock is None:
             raise ConnectionError("connection is closed")
@@ -802,9 +928,10 @@ class Connection:
                 self._receive_buffer,
                 max_response_lines=self._max_response_lines,
                 max_response_octets=self._max_response_octets,
+                check_aborted=self._check_aborted,
             )
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            self._close_after_failure(exc)
             raise
 
     def _iter_response_lines(self, sock: socket.socket) -> Iterator[bytes]:
@@ -813,6 +940,7 @@ class Connection:
             self._receive_buffer,
             max_response_lines=self._max_response_lines,
             max_response_octets=self._max_response_octets,
+            check_aborted=self._check_aborted,
         )
 
     def quit(self) -> StatusResponse:
@@ -824,14 +952,19 @@ class Connection:
             response = self._command("QUIT")
             if response.code != 205:
                 self._require_failure_response(response, "QUIT")
-            return response
+            with self._completion():
+                return response
         finally:
             self.close()
 
     def close(self) -> None:
         """Close the local transport; repeated calls have no effect."""
-        sock = self._socket
-        self._socket = None
+        # Detach under the same lock used for abort's shutdown. Actual close
+        # and all parser cleanup belong to the owner and need no shared lock.
+        with self._lifecycle_lock:
+            sock = self._socket
+            self._socket = None
+            aborted = self._aborted
         self._receive_buffer.clear()
         self._tls_active = False
         self._authenticated = False
@@ -841,11 +974,12 @@ class Connection:
         article_content = self._article_content
         self._article_content = None
         if article_content is not None:
-            article_content._connection_closed()
+            article_content._connection_closed(aborted=aborted)
         if sock is not None:
             sock.close()
 
     def _send_command_line(self, command_line: bytes) -> StatusResponse:
+        self._check_aborted()
         sock = self._socket
         if sock is None:
             raise ConnectionError("connection is closed")
@@ -854,19 +988,24 @@ class Connection:
 
         try:
             sock.sendall(command_line)
-            response = _receive_status_response(sock, self._receive_buffer)
-        except BaseException:
-            self.close()
+            response = _receive_status_response(
+                sock, self._receive_buffer, check_aborted=self._check_aborted
+            )
+        except BaseException as exc:
+            self._close_after_failure(exc)
             raise
 
         # RFC 3977 section 3.2.1 requires the server to close after 400.
+        self._check_aborted()
         if response.code == 400:
             self.close()
-        return response
+        with self._completion():
+            return response
 
     def _require_failure_response(
         self, response: StatusResponse, command: str
     ) -> None:
+        self._check_aborted()
         # RFC 3977 section 3.2 fixes response framing by status code. Once a
         # command's expected success code has been excluded, only a complete
         # 4xx/5xx failure can be returned without guessing at further framing.
@@ -876,6 +1015,7 @@ class Connection:
         ):
             return
         self.close()
+        self._check_aborted()
         raise ProtocolError(
             f"unexpected {command} response status {response.code}"
         )
@@ -883,20 +1023,25 @@ class Connection:
     def _handle_authinfo_failure(
         self, response: StatusResponse, variant: str
     ) -> StatusResponse:
+        self._check_aborted()
         # RFC 4643 sections 2.2 and 2.3 prohibit 480 for every AUTHINFO
         # command. Other complete 4xx/5xx replies reject this attempt without
         # making an otherwise usable session invalid.
         if response.code == 480:
             self.close()
+            self._check_aborted()
             raise ProtocolError(
                 f"invalid AUTHINFO {variant} response status {response.code}"
             )
         if response.classification.value not in (4, 5):
             self.close()
+            self._check_aborted()
             raise ProtocolError(
                 f"unexpected AUTHINFO {variant} response status {response.code}"
             )
-        return _redact_authinfo_response(response)
+        result = _redact_authinfo_response(response)
+        with self._completion():
+            return result
 
     def _article_content_command(
         self,
@@ -906,6 +1051,7 @@ class Connection:
         *,
         max_line_octets: int | None,
     ) -> tuple[StatusResponse, ArticleIdentity | None, ArticleContent | None]:
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
         max_line_octets = _validate_article_line_limit(max_line_octets)
@@ -913,34 +1059,39 @@ class Connection:
             keyword, success_code, target
         )
         if identity is None:
-            return response, None, None
+            with self._completion():
+                return response, None, None
 
         sock = self._socket
         if sock is None:  # pragma: no cover - success cannot close the socket.
             raise ConnectionError("connection is closed")
         content = ArticleContent(self, sock, max_line_octets)
-        self._article_content = content
-        return response, identity, content
+        with self._completion():
+            self._article_content = content
+            return response, identity, content
 
     def _article_status_command(
         self, keyword: str, success_code: int, target: int | str | None
     ) -> tuple[StatusResponse, ArticleIdentity | None]:
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
 
         argument, requested_message_id = _format_article_target(target)
-        if requested_message_id is None and self.selected_group is None:
+        if requested_message_id is None and self._selected_group is None:
             raise ValueError("no newsgroup is selected")
 
         response = self._command(keyword, *(() if argument is None else (argument,)))
         if response.code != success_code:
             if response.classification.value not in (4, 5):
                 self.close()
+                self._check_aborted()
                 raise ProtocolError(
                     f"unexpected {keyword} response status {response.code}"
                 )
-            self._apply_article_rejection(response, target)
-            return response, None
+            with self._completion():
+                self._apply_article_rejection(response, target)
+                return response, None
 
         try:
             identity = _parse_article_identity(
@@ -968,35 +1119,37 @@ class Connection:
                 )
             if (
                 requested_message_id is not None
-                and self.selected_group is None
+                and self._selected_group is None
                 and identity.article_number != 0
             ):
                 raise ProtocolError(
                     f"{keyword} response returned an article number without a group"
                 )
-        except ProtocolError:
+        except ProtocolError as exc:
             # An invalid success leaves selection uncertain, and a multiline
             # success leaves unread framing.
-            self.close()
+            self._close_after_failure(exc)
             raise
 
         # RFC 3977 section 6.2.1: numeric forms change the current article;
         # Message-ID forms never do, even when the server returns a number.
-        if requested_message_id is None:
-            self._current_article = identity
-            self._current_article_valid = True
-        return response, identity
+        with self._completion():
+            if requested_message_id is None:
+                self._current_article = identity
+                self._current_article_valid = True
+            return response, identity
 
     def _navigate_article(
         self, keyword: str, *, forward: bool
     ) -> tuple[StatusResponse, ArticleIdentity | None]:
+        self._check_aborted()
         if self._socket is None:
             raise ConnectionError("connection is closed")
 
-        selection = self.selected_group
+        selection = self._selected_group
         if selection is None:
             raise ValueError("no newsgroup is selected")
-        previous = self.current_article
+        previous = self._current_article
         if not self._current_article_valid:
             raise ValueError("no current article is selected")
 
@@ -1004,20 +1157,22 @@ class Connection:
         if response.code != 223:
             if response.classification.value not in (4, 5):
                 self.close()
+                self._check_aborted()
                 raise ProtocolError(
                     f"unexpected {keyword} response status {response.code}"
                 )
             # RFC 3977 sections 6.1.3 and 6.1.4 say the rejection does not
             # change server state. Status 412 or 420 nevertheless proves that
             # the corresponding locally cached belief was already stale.
-            if response.code == 412:
-                self._selected_group = None
-                self._current_article = None
-                self._current_article_valid = False
-            elif response.code == 420:
-                self._current_article = None
-                self._current_article_valid = False
-            return response, None
+            with self._completion():
+                if response.code == 412:
+                    self._selected_group = None
+                    self._current_article = None
+                    self._current_article_valid = False
+                elif response.code == 420:
+                    self._current_article = None
+                    self._current_article_valid = False
+                return response, None
 
         try:
             identity = _parse_article_identity(response.remainder, allow_zero=False)
@@ -1028,16 +1183,17 @@ class Connection:
                 raise ProtocolError(
                     f"{keyword} response article number moved in the wrong direction"
                 )
-        except ProtocolError:
+        except ProtocolError as exc:
             # RFC 3977 sections 6.1.3 and 6.1.4 say a valid 223 changes
             # the server's current article. A malformed 223 leaves local
             # state unknowably out of sync, so the stream cannot be reused.
-            self.close()
+            self._close_after_failure(exc)
             raise
 
-        self._current_article = identity
-        self._current_article_valid = True
-        return response, identity
+        with self._completion():
+            self._current_article = identity
+            self._current_article_valid = True
+            return response, identity
 
     def _apply_article_rejection(
         self, response: StatusResponse, target: int | str | None
@@ -1800,10 +1956,15 @@ def _are_version_arguments(arguments: tuple[bytes, ...]) -> bool:
 
 
 def _receive_status_response(
-    sock: socket.socket, receive_buffer: bytearray
+    sock: socket.socket,
+    receive_buffer: bytearray,
+    *,
+    check_aborted: Callable[[], None] | None = None,
 ) -> StatusResponse:
     # RFC 3977 section 3.1 includes CRLF in this 512-octet limit.
-    line = _read_line(sock, receive_buffer, _MAX_STATUS_LINE_OCTETS)
+    line = _read_line(
+        sock, receive_buffer, _MAX_STATUS_LINE_OCTETS, check_aborted=check_aborted
+    )
     try:
         return parse_status_line(line)
     except ValueError as exc:
@@ -1816,6 +1977,7 @@ def _receive_multiline_body(
     *,
     max_response_lines: int | None = None,
     max_response_octets: int | None = None,
+    check_aborted: Callable[[], None] | None = None,
 ) -> bytes:
     # RFC 3977 section 3.1.1 defines dot-stuffing and the exact terminator,
     # and explicitly places no generic length limit on multiline data lines.
@@ -1825,6 +1987,7 @@ def _receive_multiline_body(
         receive_buffer,
         max_response_lines=max_response_lines,
         max_response_octets=max_response_octets,
+        check_aborted=check_aborted,
     ):
         body.extend(content)
         body.extend(b"\r\n")
@@ -1838,6 +2001,7 @@ def _iter_multiline_lines(
     max_line_octets: int | None = None,
     max_response_lines: int | None = None,
     max_response_octets: int | None = None,
+    check_aborted: Callable[[], None] | None = None,
 ) -> Iterator[bytes]:
     response_lines = 0
     response_octets = 0
@@ -1867,6 +2031,7 @@ def _iter_multiline_lines(
                 sock,
                 receive_buffer,
                 None if read_limit is None else read_limit[0],
+                check_aborted=check_aborted,
             )
         except ProtocolError as exc:
             if read_limit is None:
@@ -1915,9 +2080,13 @@ def _read_line(
     sock: socket.socket,
     receive_buffer: bytearray,
     max_octets: int | None = None,
+    *,
+    check_aborted: Callable[[], None] | None = None,
 ) -> bytes:
     search_start = 0
     while True:
+        if check_aborted is not None:
+            check_aborted()
         newline = receive_buffer.find(b"\n", search_start)
         if newline >= 0:
             line_end = newline + 1

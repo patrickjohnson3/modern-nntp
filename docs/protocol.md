@@ -97,6 +97,17 @@ unexpected non-failure responses raise `ProtocolError`. In contrast, `close()`
 and context-manager exit only release the local transport and never send
 protocol bytes.
 
+`abort()` is a local, terminal interruption policy, not an NNTP command.
+RFC 3977 Section 5.4.2 also requires servers to handle clients that disconnect
+without QUIT. Abort shuts down the transport without sending protocol bytes;
+the owning thread releases it and never attempts to resume an interrupted
+exchange. In particular, an interrupted multiline response cannot count as
+normal completion without its terminating dot line (Section 3.1.1). During
+STARTTLS, an aborted handshake leaves the connection unusable, consistent with
+RFC 4642 Section 2.2.2's requirement to start TLS after `382` and recommendation
+to close after negotiation failure. The thread-ownership and completion-race
+contract is described in [the design notes](design.md#ownership-and-interruption).
+
 ### Expired current articles
 
 RFC 3977 Section 6.2.1.2 requires unsuccessful article retrieval to leave the
@@ -125,6 +136,12 @@ accepted the article. In particular, RFC 3977 notes that a session can be
 interrupted after the server accepted an article but before its affirmative
 response reaches the client. The flag exposes only the transport boundary and
 does not add retry or delivery policy.
+
+Explicit abort during the exchange preserves this boundary: `PostError` chains
+`ConnectionAbortedError`, with a false flag if interruption was observed before
+the first article-write attempt and a true flag after that attempt. Shutdown
+cannot retract bytes already sent or resolve the server-acceptance uncertainty
+described by RFC 3977 Section 6.3.1.2.
 
 ## Overview data
 
