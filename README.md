@@ -19,7 +19,18 @@ source .venv/bin/activate
 python -m pip install -e ".[dev]"
 ```
 
-Python 3.10 or newer is required.
+Python 3.10 or newer is required. CI runs the test suite on CPython 3.10 and
+3.14 on Ubuntu (`ubuntu-latest`). Linting, type checking, and distribution
+checks run on Python 3.14; mypy targets the declared minimum version.
+
+Library compatibility does not provide security updates for the Python
+interpreter. Use an interpreter receiving security maintenance from upstream
+Python or your environment's vendor.
+
+We review supported Python versions at upstream end-of-life, considering
+continued vendor security maintenance, actual downstream needs, and
+demonstrated maintenance cost before changing the minimum. Upstream end-of-life
+does not automatically end library compatibility or raise the minimum version.
 
 ## Minimal usage
 
