@@ -30,3 +30,18 @@
   exact framing, and the [POST failure boundary](protocol.md#post-failure-boundary).
   Failure tests should target the relevant protocol write rather than depend on
   an incidental send-call count. Measure the benefit before adding batching policy.
+
+- [ ] **Deferred: validate Python 3.15 support.** Run the repository's canonical
+  checks on Python 3.15 before adding it to the validated versions in CI and
+  documentation. Its final release is scheduled for October 1, 2026, in
+  [PEP 790](https://peps.python.org/pep-0790/).
+
+- [ ] **Deferred: review Python 3.10 support at lifecycle milestones.** Review
+  the minimum version at Python 3.10's October 2026 upstream end-of-life
+  ([PEP 619](https://peps.python.org/pep-0619/)), then again when Ubuntu 22.04's
+  standard security maintenance ends in May 2027
+  ([Canonical lifecycle](https://ubuntu.com/about/release-cycle)). Distinguish
+  upstream end-of-life from continued vendor security maintenance. Base any
+  removal on actual downstream needs and demonstrated maintenance cost; the
+  September 2026 review found no justification for an immediate minimum-version
+  increase.
