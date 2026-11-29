@@ -40,9 +40,10 @@ documentation before implementing the behavior.
   credentials on plaintext connections requires an explicit caller choice.
 - Never include authentication secrets in logs, exceptions, representations,
   fixtures, or captured transcripts.
-- Change selected group, selected article, and cached capability state only
-  after the server confirms the change. Rediscover capabilities after
-  `STARTTLS`, authentication, or `MODE READER` when required by the RFCs.
+- Update selected group and article state only after a validated protocol
+  outcome or when invalidating the local connection. Keep capabilities
+  uncached. Callers query them again after successful `STARTTLS` or
+  authentication.
 - Treat framing loss, premature EOF, and failed TLS negotiation as fatal to the
   connection. Do not attempt to resynchronize or reuse that byte stream.
 

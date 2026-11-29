@@ -41,10 +41,10 @@ The implementation should have one clear path for each of these operations:
 8. request orderly shutdown with `QUIT` or invalidate it after I/O failure or
    an explicit abort.
 
-Protocol state belongs to the session. Selected group/article state and cached
-capabilities change only after a successful server response. Once framing is
-lost, the connection is unusable; the client should fail clearly instead of
-attempting to resynchronize the stream.
+Protocol state belongs to the session. Validated protocol outcomes can update
+or invalidate the group and article selection. Closing the connection clears
+the local selection. Each `capabilities()` call queries the server. Once framing
+is lost, the client invalidates the connection and reports the failure.
 
 ## Data and API boundaries
 
