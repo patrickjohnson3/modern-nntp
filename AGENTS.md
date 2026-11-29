@@ -46,6 +46,9 @@ documentation before implementing the behavior.
   authentication.
 - Treat framing loss, premature EOF, and failed TLS negotiation as fatal to the
   connection. Do not attempt to resynchronize or reuse that byte stream.
+- Keep commands, response iteration, and cleanup with the connection owner.
+  `abort()` is the only operation supported from another thread while the owner
+  is active. See [ownership and interruption](docs/design.md#ownership-and-interruption).
 
 ## Working practices
 
