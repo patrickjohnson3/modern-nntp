@@ -63,11 +63,11 @@ documentation before implementing the behavior.
 - Use deterministic transcript or local fake-server tests. Tests must not
   require access to a public NNTP server.
 - Cover success, temporary failure, permanent failure, malformed input, and
-  connection-loss paths as applicable to each protocol operation. Failure
-  tests must assert the exception category, resulting session state, and
-  whether the connection remains reusable. Verify that server rejections do
-  not mutate unconfirmed state and that framing or transport failures
-  invalidate the connection.
+  connection-loss paths as applicable to each protocol operation. For
+  failures, assert the documented response status or exception category, the
+  resulting session state, and whether the connection remains reusable.
+  Verify that server rejections do not mutate unconfirmed state and that
+  framing or transport failures invalidate the connection.
 - Keep unrelated changes out of a patch. Update the design or protocol notes
   when a change alters a documented decision.
 
