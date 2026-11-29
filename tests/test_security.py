@@ -1084,6 +1084,33 @@ def test_authenticate_malformed_user_response_invalidates_connection(
     assert_received_exact(server, b"AUTHINFO USER test-only-user\r\n")
 
 
+def test_authenticate_malformed_pass_reply_drops_echo_from_exception_chain(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    client, server = socket_pair
+    password = b"synthetic-password-marker\xff"
+    server.sendall(
+        b"200 server ready\r\n381 password required\r\n481 " + password + b"\r\n"
+    )
+    connection = connect("news.example")
+
+    with pytest.raises(ProtocolError, match="invalid response line") as caught:
+        connection.authenticate("test-only-user", password, allow_insecure=True)
+
+    parse_error = caught.value.__cause__
+    assert isinstance(parse_error, ValueError)
+    assert str(parse_error) == "status line must be valid UTF-8"
+    # UnicodeDecodeError.object would retain the entire echoed credential.
+    assert parse_error.__context__ is None
+    assert parse_error.__cause__ is None
+    assert connection.closed
+    assert not connection.authenticated
+    assert client.fileno() == -1
+    assert_received_exact(
+        server, b"AUTHINFO USER test-only-user\r\nAUTHINFO PASS " + password + b"\r\n"
+    )
+
+
 def test_authenticate_user_eof_invalidates_connection(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:

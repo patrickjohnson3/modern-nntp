@@ -79,6 +79,9 @@ def parse_status_line(line: bytes) -> StatusResponse:
     try:
         remainder.decode("utf-8")
     except UnicodeDecodeError:
-        raise ValueError("status line must be valid UTF-8") from None
+        pass
+    else:
+        return StatusResponse(code=code, remainder=remainder)
 
-    return StatusResponse(code=code, remainder=remainder)
+    # The decoder exception holds the response bytes, which may echo credentials.
+    raise ValueError("status line must be valid UTF-8")
