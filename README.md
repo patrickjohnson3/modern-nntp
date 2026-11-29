@@ -313,6 +313,24 @@ python -m build
 See [the protocol notes](docs/protocol.md) for standards decisions and
 [the design notes](docs/design.md) for architecture and resource behavior.
 
+## Verify release artifacts
+
+Choose the release commit and version before building packages. Start from a
+fresh checkout of that commit and confirm that `pyproject.toml` contains the
+intended version. In a disposable environment with the development extras
+installed, build into a new directory to keep earlier builds separate.
+
+```console
+release_dist=$(mktemp -d)
+python -m build --outdir "$release_dist"
+```
+
+Confirm that both archives carry the intended version. As in
+[CI's distribution check](.github/workflows/ci.yml), install the new wheel in
+the disposable environment, extract the source archive into a separate
+directory, and run `python -I -m pytest` from the extracted source. Distribute
+the verified artifacts from `"$release_dist"`.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
