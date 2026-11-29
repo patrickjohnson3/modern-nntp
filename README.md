@@ -244,7 +244,9 @@ line's CRLF, and excludes the initial status line, dot-stuffing octet, and final
 dot terminator. Exactly-at-limit responses succeed. Callers can supply smaller
 non-negative values or explicitly use `None` to disable either limit. Crossing
 a limit raises `ResponseLimitError`, returns no partial result, and closes the
-connection because its unread response cannot be safely reused.
+connection because its unread response cannot be safely reused. These limits
+count protocol data. Temporary parser collections and Python result objects
+can use substantially more memory than the response byte budget.
 `ARTICLE`, `HEAD`, and `BODY` optionally accept `max_line_octets`, measured on
 each dot-unstuffed logical line without CRLF. `None` keeps the RFC's unbounded
 line behavior. The aggregate connection limits do not apply to `ArticleContent`,
@@ -258,6 +260,40 @@ Message-ID targets. The legacy `xhdr()` compatibility method is intentionally
 limited to header fields and current or numeric/range targets, which keeps its
 result keyed by article number. Its successful value tuple is empty when a
 legacy server uses either RFC 2980 no-match response form.
+
+### Bound a reader operation
+
+Choose limits that fit the responses you expect. Use a finite socket timeout
+for individual I/O waits. For an elapsed time budget across commands, start a
+timer once connected and call `abort()` when it expires. The timer covers
+established I/O, including a response that arrives steadily, with the
+[interruption limits described above](#interrupt-an-established-connection).
+
+```python
+from threading import Timer
+
+from nntp import connect_tls
+
+with connect_tls(
+    "news.example",
+    timeout=5,
+    max_response_lines=10_000,
+    max_response_octets=4 * 1024 * 1024,
+) as client:
+    deadline = Timer(15, client.abort)
+    deadline.start()
+    try:
+        client.capabilities()  # Eager response, subject to both connection limits.
+        response, _, content = client.article(
+            "<article@example>", max_line_octets=1024 * 1024
+        )
+        if content is None:
+            raise RuntimeError(f"ARTICLE rejected with status {response.code}")
+        with content:
+            received_octets = sum(len(line) for line in content)
+    finally:
+        deadline.cancel()
+```
 
 ## Deliberate non-goals
 
