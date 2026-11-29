@@ -160,15 +160,19 @@ def test_hdr_current_article_uses_confirmed_group_current_state(
     ("method_name", "success_code"), [("hdr", 225), ("xhdr", 221)]
 )
 @pytest.mark.parametrize(
-    ("target", "argument"),
+    ("target", "argument", "expired"),
     [
-        (10, b" 10"),
-        (None, b""),
-        ((10, 10), b" 10-10"),
-        ((12, None), b" 12-"),
-        ((12, 10), b" 12-10"),
+        (10, b" 10", False),
+        (None, b"", False),
+        (None, b"", True),
+        ((10, 10), b" 10-10", False),
+        ((12, None), b" 12-", False),
+        ((12, 10), b" 12-10", False),
     ],
-    ids=["single", "confirmed-current", "above-upper", "below-open", "reversed"],
+    ids=[
+        "single", "confirmed-current", "expired-current", "above-upper", "below-open",
+        "reversed",
+    ],
 )
 def test_header_success_for_wrong_article_drains_block_and_preserves_session(
     socket_pair: tuple[socket.socket, socket.socket],
@@ -176,6 +180,7 @@ def test_header_success_for_wrong_article_drains_block_and_preserves_session(
     success_code: int,
     target: int | tuple[int, int | None] | None,
     argument: bytes,
+    expired: bool,
 ) -> None:
     # RFC 3977 section 8.5.2; legacy XHDR follows RFC 2980 section 2.6.
     client, server = socket_pair
@@ -183,6 +188,7 @@ def test_header_success_for_wrong_article_drains_block_and_preserves_session(
         b"200 server ready\r\n"
         b"211 3 10 12 example.group\r\n"
         b"223 10 <article.10@example>\r\n"
+        + (b"423 current article expired\r\n" if expired else b"")
         + f"{success_code} headers follow\r\n".encode()
         + b"11 wrong article\r\n.\r\n"
         b"223 10 <article.10@example>\r\n"
@@ -190,6 +196,9 @@ def test_header_success_for_wrong_article_drains_block_and_preserves_session(
     connection = connect("news.example")
     connection.group("example.group")
     connection.stat(10)
+    if expired:
+        assert connection.stat() == (StatusResponse(423, b"current article expired"), None)
+        assert connection.current_article is None
     selection = connection.selected_group
     current = connection.current_article
 
@@ -202,11 +211,12 @@ def test_header_success_for_wrong_article_drains_block_and_preserves_session(
     assert client.fileno() != -1
     response, identity = connection.stat()
     assert response.code == 223
-    assert identity == current
+    assert identity == ArticleIdentity(10, "<article.10@example>")
     connection.close()
     assert_received_exact(
         server,
         b"GROUP example.group\r\nSTAT 10\r\n"
+        + (b"STAT\r\n" if expired else b"")
         + method_name.upper().encode()
         + b" Subject" + argument + b"\r\nSTAT\r\n",
     )

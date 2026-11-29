@@ -237,6 +237,7 @@ class Connection:
         self._greeting = greeting
         self._selected_group: GroupSelection | None = None
         self._current_article: ArticleIdentity | None = None
+        self._current_article_number: int | None = None
         self._current_article_valid = False
 
     @property
@@ -518,8 +519,7 @@ class Connection:
             self._authenticated = False
             # A successful handshake resets NNTP to immediately after greeting.
             self._selected_group = None
-            self._current_article = None
-            self._current_article_valid = False
+            self._reset_current_article()
             return response
 
     def capabilities(
@@ -608,9 +608,9 @@ class Connection:
 
         with self._completion():
             self._selected_group = selection
-            # GROUP resets the current article without identifying it.
-            self._current_article = None
-            self._current_article_valid = selection.estimated_count != 0
+            # An empty group can report a nonzero estimate. Let the server
+            # resolve the cursor when GROUP has not confirmed its number.
+            self._reset_current_article(cursor_valid=selection.estimated_count != 0)
             return response, selection
 
     def article(
@@ -735,8 +735,7 @@ class Connection:
             with self._completion():
                 if response.code == 412:
                     self._selected_group = None
-                    self._current_article = None
-                    self._current_article_valid = False
+                    self._reset_current_article()
                 return response, ()
 
         sock = self._socket
@@ -824,11 +823,9 @@ class Connection:
             with self._completion():
                 if response.code == 412:
                     self._selected_group = None
-                    self._current_article = None
-                    self._current_article_valid = False
+                    self._reset_current_article()
                 elif response.code == 420 and target is None:
-                    self._current_article = None
-                    self._current_article_valid = False
+                    self._reset_current_article()
                 return response, ()
 
         sock = self._socket
@@ -880,7 +877,7 @@ class Connection:
                     if not _header_target_contains(
                         target,
                         value.article_number,
-                        current_article=self._current_article,
+                        current_article_number=self._current_article_number,
                     ):
                         raise ProtocolError(
                             f"{keyword} response article number is outside the request"
@@ -969,8 +966,7 @@ class Connection:
         self._tls_active = False
         self._authenticated = False
         self._selected_group = None
-        self._current_article = None
-        self._current_article_valid = False
+        self._reset_current_article()
         article_content = self._article_content
         self._article_content = None
         if article_content is not None:
@@ -1103,8 +1099,8 @@ class Connection:
                 )
             if (
                 target is None
-                and self._current_article is not None
-                and identity.article_number != self._current_article.article_number
+                and self._current_article_number is not None
+                and identity.article_number != self._current_article_number
             ):
                 raise ProtocolError(
                     f"{keyword} response article number does not match "
@@ -1135,8 +1131,7 @@ class Connection:
         # Message-ID forms never do, even when the server returns a number.
         with self._completion():
             if requested_message_id is None:
-                self._current_article = identity
-                self._current_article_valid = True
+                self._confirm_current_article(identity)
             return response, identity
 
     def _navigate_article(
@@ -1149,7 +1144,7 @@ class Connection:
         selection = self._selected_group
         if selection is None:
             raise ValueError("no newsgroup is selected")
-        previous = self._current_article
+        previous_number = self._current_article_number
         if not self._current_article_valid:
             raise ValueError("no current article is selected")
 
@@ -1167,18 +1162,16 @@ class Connection:
             with self._completion():
                 if response.code == 412:
                     self._selected_group = None
-                    self._current_article = None
-                    self._current_article_valid = False
+                    self._reset_current_article()
                 elif response.code == 420:
-                    self._current_article = None
-                    self._current_article_valid = False
+                    self._reset_current_article()
                 return response, None
 
         try:
             identity = _parse_article_identity(response.remainder, allow_zero=False)
-            if previous is not None and (
-                (forward and identity.article_number <= previous.article_number)
-                or (not forward and identity.article_number >= previous.article_number)
+            if previous_number is not None and (
+                (forward and identity.article_number <= previous_number)
+                or (not forward and identity.article_number >= previous_number)
             ):
                 raise ProtocolError(
                     f"{keyword} response article number moved in the wrong direction"
@@ -1191,9 +1184,18 @@ class Connection:
             raise
 
         with self._completion():
-            self._current_article = identity
-            self._current_article_valid = True
+            self._confirm_current_article(identity)
             return response, identity
+
+    def _reset_current_article(self, *, cursor_valid: bool = False) -> None:
+        self._current_article = None
+        self._current_article_number = None
+        self._current_article_valid = cursor_valid
+
+    def _confirm_current_article(self, identity: ArticleIdentity) -> None:
+        self._current_article = identity
+        self._current_article_number = identity.article_number
+        self._current_article_valid = True
 
     def _apply_article_rejection(
         self, response: StatusResponse, target: int | str | None
@@ -1203,11 +1205,9 @@ class Connection:
         # implicit current number no longer refers to an article.
         if response.code == 412:
             self._selected_group = None
-            self._current_article = None
-            self._current_article_valid = False
+            self._reset_current_article()
         elif response.code == 420:
-            self._current_article = None
-            self._current_article_valid = False
+            self._reset_current_article()
         elif response.code == 423 and target is None:
             # The article disappeared, but the server retains its current
             # number for NEXT/LAST (RFC 3977 section 6.2.1.2, held errata above).
@@ -1733,7 +1733,7 @@ def _header_target_contains(
     target: int | tuple[int, int | None] | str | None,
     article_number: int,
     *,
-    current_article: ArticleIdentity | None,
+    current_article_number: int | None,
 ) -> bool:
     if isinstance(target, str):
         return True
@@ -1741,7 +1741,7 @@ def _header_target_contains(
         return _overview_target_contains(target, article_number)
     if isinstance(target, int) and not isinstance(target, bool):
         return article_number == target
-    return current_article is None or article_number == current_article.article_number
+    return current_article_number is None or article_number == current_article_number
 
 
 def _format_article_target(target: int | str | None) -> tuple[str | None, str | None]:

@@ -178,7 +178,9 @@ server chooses the next or previous existing article; the client performs no
 article-number arithmetic.
 An implicit article retrieval rejected with `423` clears the known identity
 but preserves the navigation cursor: the article can disappear while its
-number remains current. A `420` response instead invalidates that cursor.
+number remains current. The client retains that number when known and uses it
+to validate navigation and implicit-current article and header replies. A `420`
+response instead invalidates that cursor.
 
 The supported API is exported explicitly from the `nntp` package root. Public
 operations correspond to NNTP concepts rather than raw command or multiline

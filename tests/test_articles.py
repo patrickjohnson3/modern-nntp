@@ -175,8 +175,9 @@ def test_article_message_id_success_for_wrong_article_invalidates_session(
     ("method_name", "success_code"),
     [("article", 220), ("head", 221), ("body", 222), ("stat", 223)],
 )
+@pytest.mark.parametrize("expired", [False, True], ids=["current", "expired"])
 def test_article_current_success_for_wrong_article_invalidates_session(
-    monkeypatch: pytest.MonkeyPatch, method_name: str, success_code: int
+    monkeypatch: pytest.MonkeyPatch, method_name: str, success_code: int, expired: bool
 ) -> None:
     # RFC 3977 sections 6.2.1.2 through 6.2.4: the implicit form uses the
     # current article number and must not change it.
@@ -185,15 +186,19 @@ def test_article_current_success_for_wrong_article_invalidates_session(
         monkeypatch,
         b"200 server ready\r\n",
         b"211 2 40 41 example.group\r\n",
-        b"223 40 <current@example>\r\n",
+        b"223 40 <current@example>\r\n"
+        + (b"423 current article expired\r\n" if expired else b""),
         f"{success_code} 41 <other@example>\r\n".encode() + body,
     )
     connection = connect("news.example")
     connection.group("example.group")
     connection.stat(40)
     assert connection.current_article == ArticleIdentity(40, "<current@example>")
+    if expired:
+        assert connection.stat() == (StatusResponse(423, b"current article expired"), None)
+        assert connection.current_article is None
 
-    with pytest.raises(ProtocolError):
+    with pytest.raises(ProtocolError, match="does not match the current article"):
         getattr(connection, method_name)()
 
     assert connection.closed is True
@@ -204,6 +209,7 @@ def test_article_current_success_for_wrong_article_invalidates_session(
         connection.stat(40)
     assert scripted.sent == (
         b"GROUP example.group\r\nSTAT 40\r\n"
+        + (b"STAT\r\n" if expired else b"")
         + method_name.upper().encode()
         + b"\r\n"
     )
@@ -218,6 +224,7 @@ def test_successful_group_selection_clears_a_confirmed_current_article(
         b"211 1 40 40 first.group\r\n"
         b"223 40 <current@example>\r\n"
         b"211 1 50 50 second.group\r\n"
+        b"223 50 <second@example>\r\n"
     )
     connection = connect("news.example")
     connection.group("first.group")
@@ -227,6 +234,7 @@ def test_successful_group_selection_clears_a_confirmed_current_article(
     connection.group("second.group")
 
     assert connection.current_article is None
+    assert connection.stat()[1] == ArticleIdentity(50, "<second@example>")
     connection.close()
 
 
@@ -1046,27 +1054,42 @@ def test_navigation_malformed_success_invalidates_connection(
     ("method_name", "returned_number"),
     [("next", 9), ("next", 10), ("last", 11), ("last", 10)],
 )
+@pytest.mark.parametrize("expired", [False, True], ids=["current", "expired"])
 def test_navigation_rejects_success_that_does_not_move_in_required_direction(
     socket_pair: tuple[socket.socket, socket.socket],
     method_name: str,
     returned_number: int,
+    expired: bool,
 ) -> None:
     client, server = socket_pair
     server.sendall(
         b"200 server ready\r\n"
         b"211 3 9 11 example.group\r\n"
         b"223 10 <article.10@example> article exists\r\n"
+        + (b"423 current article expired\r\n" if expired else b"")
         + f"223 {returned_number} <moved@example> article found\r\n".encode()
     )
     connection = connect("news.example")
     connection.group("example.group")
     connection.stat(10)
+    if expired:
+        assert connection.stat() == (StatusResponse(423, b"current article expired"), None)
+        assert connection.current_article is None
 
     with pytest.raises(ProtocolError, match="wrong direction"):
         getattr(connection, method_name)()
 
     assert client.fileno() == -1
+    assert connection.closed
+    assert connection.selected_group is None
     assert connection.current_article is None
+    assert_received_exact(
+        server,
+        b"GROUP example.group\r\nSTAT 10\r\n"
+        + (b"STAT\r\n" if expired else b"")
+        + method_name.upper().encode()
+        + b"\r\n",
+    )
 
 
 def test_navigation_unexpected_nonfailure_status_invalidates_connection(
