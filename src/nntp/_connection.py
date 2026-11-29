@@ -1373,13 +1373,15 @@ def _encode_command(keyword: str, arguments: tuple[str, ...]) -> bytes:
 def _encode_authinfo_command(
     variant: bytes, credential: bytes | str, credential_name: str
 ) -> bytes:
-    if isinstance(credential, bytes):
-        credential_octets = credential
-    else:
-        try:
-            credential_octets = credential.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError(f"{credential_name} must be valid UTF-8") from None
+    try:
+        credential_octets: bytes | None = (
+            credential if isinstance(credential, bytes) else credential.encode("utf-8")
+        )
+    except UnicodeEncodeError:
+        credential_octets = None
+    if credential_octets is None:
+        # The encoding exception holds the input, even if its display is suppressed.
+        raise ValueError(f"{credential_name} must be valid UTF-8")
     if not credential_octets:
         raise ValueError(f"{credential_name} must not be empty")
 

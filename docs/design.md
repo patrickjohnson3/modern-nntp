@@ -273,19 +273,18 @@ closes the owned transport. After a server accepts STARTTLS, any negotiation
 failure closes the connection, and a successful negotiation clears selected
 group/article state. Capabilities and overview formats remain uncached, so
 callers choose when to rediscover them.
-Authentication credentials are caller-provided, retained no longer than
-needed, and redacted from all representations and diagnostics. USER/PASS uses
-a direct method rather than an authentication-provider abstraction. It
-requires TLS unless the caller supplies an explicit keyword-only insecure
-override, tracks only whether authentication has succeeded, and preserves
-selected group/article state because this mechanism installs no protocol
-security layer. Authentication response commentary is discarded so a server
-cannot echo credentials through a returned value. The immutable caller `str`
-or `bytes` values and temporary encoded command lines cannot be securely
-erased in Python; the connection does not retain either credential after the
-method returns. A password is optional at the API boundary because a server
-may authenticate from `AUTHINFO USER` alone; it is required locally only if
-the server responds with 381.
+Authentication uses caller-provided credentials. Validation errors omit their
+values and discard the underlying UTF-8 encoding error, which holds the input.
+USER/PASS requires TLS unless the caller supplies an explicit keyword-only
+insecure override. The session tracks whether authentication has succeeded
+and preserves selected group/article state because this mechanism installs no
+protocol security layer. Authentication discards response commentary that
+could echo credentials through a returned value. Traceback locals can still
+contain credentials and temporary encoded command lines. Omit traceback locals
+when reporting authentication failures. Python cannot securely erase these
+immutable values. The connection stores no credentials in session state.
+A password is optional because a server may authenticate from `AUTHINFO USER`
+alone. It is required locally only if the server responds with 381.
 
 ## Testing
 

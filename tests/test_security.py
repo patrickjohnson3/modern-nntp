@@ -913,6 +913,7 @@ def test_authenticate_preserves_exact_non_utf8_byte_credentials(
         ("synthetic-user-marker\r\nDATE", "synthetic-password-marker"),
         ("synthetic-user-marker\x00", "synthetic-password-marker"),
         ("synthetic-user-marker\ud800", "synthetic-password-marker"),
+        ("synthetic-user-marker", "synthetic-password-marker\ud800"),
         ("synthetic-user-marker", "synthetic-password-marker with space"),
         ("synthetic-user-marker", "synthetic-password-marker\r\nDATE"),
         ("synthetic-user-marker", ""),
@@ -932,6 +933,9 @@ def test_authenticate_rejects_invalid_credentials_before_writing(
     with pytest.raises(ValueError) as caught:
         connection.authenticate(username, password, allow_insecure=True)
 
+    # UnicodeEncodeError would retain the original credential in its object.
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
     diagnostics = (
         str(caught.value),
         repr(caught.value),
