@@ -94,9 +94,12 @@ python -m pytest
 python -m build
 ```
 
-Run Ruff and mypy for every code change. Run pytest once the test suite exists,
-and run the build for packaging or distribution changes. All applicable checks
-must pass; if a check cannot run, record the reason in the handoff.
+Run Ruff, mypy, and pytest for changes to runtime code or tests. For packaging
+changes, including changes to which files a distribution includes, build the
+distributions and run the source archive's tests against the installed wheel.
+Follow the [release artifact procedure](README.md#verify-release-artifacts).
+All applicable checks must pass. If a check cannot run, record the reason in
+the handoff.
 
 ## Maintaining this guidance
 
@@ -104,7 +107,3 @@ Keep this file limited to enforceable contributor rules and short summaries of
 critical invariants. Put protocol explanations in `docs/protocol.md` and design
 rationale in `docs/design.md`, then link to those sources instead of copying
 them here. Update the authoritative document and any affected link together.
-
-## Before committing
-
-Inspect the staged diff and run all applicable canonical checks above.
