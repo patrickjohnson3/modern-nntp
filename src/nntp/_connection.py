@@ -746,6 +746,7 @@ class Connection:
         additional_descriptors = {
             field.lower(): field for field in overview_format.fields[7:]
         }
+        record: OverviewRecord | None
         previous_number: int | None = None
         parse_error: ProtocolError | None = None
         try:
@@ -771,6 +772,9 @@ class Connection:
                         )
                 except ProtocolError as exc:
                     parse_error = exc
+                    # The saved exception retains this frame and its locals.
+                    records.clear()
+                    record = None
                 else:
                     records.append(record)
                     previous_number = record.article_number

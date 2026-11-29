@@ -1,7 +1,10 @@
+import gc
 import socket
+import weakref
 
 import pytest
 
+import nntp._connection as connection_module
 from nntp import OverviewFormat, OverviewRecord, ProtocolError, StatusResponse, connect
 from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
@@ -674,6 +677,48 @@ def test_overview_rejects_malformed_record_after_consuming_block(
     assert client.fileno() != -1
     connection.close()
     assert_received_exact(server, b"GROUP example.group\r\nOVER 1\r\nDATE\r\n")
+
+
+def test_overview_error_does_not_keep_discarded_records_alive(
+    socket_pair: tuple[socket.socket, socket.socket], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records: list[weakref.ReferenceType[OverviewRecord]] = []
+
+    class TrackedRecord(OverviewRecord):
+        def __init__(self, **fields) -> None:
+            super().__init__(**fields)
+            records.append(weakref.ref(self))
+
+    # Observe record lifetimes while exercising the real parser and framing.
+    monkeypatch.setattr(connection_module, "OverviewRecord", TrackedRecord)
+    client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 4 1 4 example.group\r\n"
+        b"224 overview follows\r\n"
+        b"1\tSubject\tFrom\tDate\t<one@example>\t\t10\t1\r\n"
+        b"2\tSubject\tFrom\tDate\t<two@example>\t\t10\t1\r\n"
+        b"3\tincomplete\r\n"
+        b"4\tSubject\tFrom\tDate\t<four@example>\t\t10\t1\r\n"
+        b".\r\n"
+        b"205 closing connection\r\n"
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+
+        with pytest.raises(ProtocolError, match="missing mandatory fields") as caught:
+            connection.overview((1, 4), OVERVIEW_FORMAT)
+
+        gc.collect()
+        assert len(records) == 2
+        assert all(record() is None for record in records)
+        assert caught.value.__traceback__ is not None
+        assert connection.selected_group is not None
+        assert not connection.closed
+        assert connection.quit().code == 205
+
+    assert client.fileno() == -1
+    assert_received_exact(server, b"GROUP example.group\r\nOVER 1-4\r\nQUIT\r\n")
 
 
 @pytest.mark.parametrize("method_name", ["overview", "xover"])
