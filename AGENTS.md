@@ -38,8 +38,9 @@ documentation before implementing the behavior.
 
 - Enable certificate and hostname verification for TLS by default. Sending
   credentials on plaintext connections requires an explicit caller choice.
-- Never include authentication secrets in logs, exceptions, representations,
-  fixtures, or captured transcripts.
+- Keep real authentication secrets out of logs, representations, exception
+  messages, attached exception causes and contexts, and captured transcripts.
+  Omit traceback locals when reporting authentication failures.
 - Update selected group and article state only after a validated protocol
   outcome or when invalidating the local connection. Keep capabilities
   uncached. Callers query them again after successful `STARTTLS` or
