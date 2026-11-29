@@ -35,12 +35,11 @@
   checks and the source archive tests against the installed wheel on Linux.
   The CI matrix now targets 3.15 as its newest version.
 
-- [ ] **Deferred: review Python 3.10 support at lifecycle milestones.** Review
-  the minimum version at Python 3.10's October 2026 upstream end-of-life
-  ([PEP 619](https://peps.python.org/pep-0619/)), then again when Ubuntu 22.04's
-  standard security maintenance ends in May 2027
-  ([Canonical lifecycle](https://ubuntu.com/about/release-cycle)). Distinguish
-  upstream end-of-life from continued vendor security maintenance. Base any
-  removal on actual downstream needs and demonstrated maintenance cost; the
-  September 2026 review found no justification for an immediate minimum-version
-  increase.
+- [ ] **Review Python 3.10 support in May 2027.** The November 2026 review kept
+  the 3.10 minimum after upstream support ended on October 1, 2026
+  ([PEP 619](https://peps.python.org/pep-0619/)). Ubuntu 22.04 maintains its
+  bundled Python 3.10, and retaining compatibility has little maintenance cost.
+  Reassess when Ubuntu 22.04's standard security maintenance ends in May 2027
+  ([Canonical lifecycle](https://ubuntu.com/about/release-cycle)). Consider
+  downstream needs, continued vendor coverage such as Ubuntu Pro, and
+  demonstrated maintenance cost before changing the minimum.
