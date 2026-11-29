@@ -20,8 +20,8 @@ python -m pip install -e ".[dev]"
 ```
 
 Python 3.10 or newer is required. CI runs the test suite on CPython 3.10 and
-3.14 on Ubuntu (`ubuntu-latest`). Linting, type checking, and distribution
-checks run on Python 3.14; mypy targets the declared minimum version.
+3.15 on Ubuntu (`ubuntu-latest`). Linting, type checking, and distribution
+checks run on Python 3.15. Mypy targets the declared minimum version.
 
 Library compatibility does not provide security updates for the Python
 interpreter. Use an interpreter receiving security maintenance from upstream

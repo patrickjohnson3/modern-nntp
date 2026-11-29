@@ -31,10 +31,9 @@
   Failure tests should target the relevant protocol write rather than depend on
   an incidental send-call count. Measure the benefit before adding batching policy.
 
-- [ ] **Deferred: validate Python 3.15 support.** Run the repository's canonical
-  checks on Python 3.15 before adding it to the validated versions in CI and
-  documentation. Its final release is scheduled for October 1, 2026, in
-  [PEP 790](https://peps.python.org/pep-0790/).
+- [x] **Validate Python 3.15 support.** CPython 3.15.2 passed the canonical
+  checks and the source archive tests against the installed wheel on Linux.
+  The CI matrix now targets 3.15 as its newest version.
 
 - [ ] **Deferred: review Python 3.10 support at lifecycle milestones.** Review
   the minimum version at Python 3.10's October 2026 upstream end-of-life
