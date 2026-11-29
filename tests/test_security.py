@@ -103,8 +103,15 @@ def start_implicit_tls_peer(
         server.settimeout(TEST_SOCKET_TIMEOUT)
         try:
             tls_server = server_context.wrap_socket(server, server_side=True)
-            if greeting is not None:
-                tls_server.sendall(greeting)
+            if greeting is None:
+                # Send close_notify (RFC 8446 section 6.1) to exercise EOF.
+                try:
+                    tls_server.unwrap().close()
+                except ssl.SSLEOFError:
+                    # The client closes the transport after the missing greeting.
+                    pass
+                return
+            tls_server.sendall(greeting)
             for response in command_responses:
                 received.append(receive_test_line(tls_server))
                 tls_server.sendall(response)
