@@ -14,6 +14,8 @@ The normative sources are:
   extension;
 - [RFC 8143](https://www.rfc-editor.org/rfc/rfc8143.html), updated TLS security
   requirements for NNTP;
+- [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html), TLS service identity
+  verification, superseding RFC 6125 referenced by RFC 8143;
 - [RFC 8996](https://www.rfc-editor.org/rfc/rfc8996.html), which deprecates TLS
   1.0 and TLS 1.1, including for NNTP;
 - [RFC 4643](https://www.rfc-editor.org/rfc/rfc4643.html), NNTP

@@ -467,7 +467,7 @@ class Connection:
         if context is not None and not isinstance(context, ssl.SSLContext):
             raise TypeError("context must be an ssl.SSLContext")
 
-        tls_context = context if context is not None else ssl.create_default_context()
+        tls_context = context if context is not None else _default_tls_context()
         response = self._command("STARTTLS")
         if response.code != 382:
             # RFC 4642 section 2.2.1 expressly prohibits these otherwise
@@ -1281,7 +1281,7 @@ def connect_tls(
         max_response_octets, "max_response_octets"
     )
 
-    tls_context = context if context is not None else ssl.create_default_context()
+    tls_context = context if context is not None else _default_tls_context()
     sock = socket.create_connection((host, port), timeout)
     try:
         # RFC 8143 sections 3.3, A.2, and A.5 require immediate TLS on the
@@ -1302,6 +1302,13 @@ def connect_tls(
     except BaseException:
         tls_sock.close()
         raise
+
+
+def _default_tls_context() -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    # RFC 9525 section 2 excludes the subject Common Name as a service identity.
+    context.hostname_checks_common_name = False
+    return context
 
 
 def _receive_greeting(

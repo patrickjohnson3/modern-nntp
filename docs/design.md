@@ -264,8 +264,10 @@ The library creates no workers and owns no cancellation policy or retry policy.
 ## Security
 
 TLS uses `ssl.SSLContext` with certificate and hostname verification enabled by
-default. `connect_tls()` wraps the newly opened socket before reading the
-normal NNTP greeting; `STARTTLS` wraps without an automatic handshake and
+default. Library-created contexts match the server identity against the
+certificate's Subject Alternative Name under RFC 9525. `connect_tls()` wraps
+the newly opened socket before reading the normal NNTP greeting. `STARTTLS`
+wraps without an automatic handshake and
 publishes the wrapped transport under lifecycle synchronization before
 handshaking outside it. TLS success is committed only if abort has not won;
 an aborted handshake cannot resurrect a usable connection. Neither introduces

@@ -17,9 +17,10 @@ from tests._socket_helpers import (
     use_scripted_socket,
 )
 
-# This certificate and private key are synthetic, public test fixtures only.
+# These certificates and their shared key are synthetic, public test fixtures.
 TLS_CERTIFICATE = Path(__file__).with_name("fixtures") / "starttls-cert.pem"
 TLS_PRIVATE_KEY = Path(__file__).with_name("fixtures") / "starttls-key.pem"
+CN_ONLY_CERTIFICATE = TLS_CERTIFICATE.with_name("cn-only-cert.pem")
 
 
 def receive_test_line(sock: socket.socket) -> bytes:
@@ -33,11 +34,14 @@ def receive_test_line(sock: socket.socket) -> bytes:
 
 
 def start_tls_peer(
-    server: socket.socket, post_tls_responses: tuple[bytes, ...] | None
+    server: socket.socket,
+    post_tls_responses: tuple[bytes, ...] | None,
+    *,
+    certificate: Path = TLS_CERTIFICATE,
 ) -> tuple[threading.Thread, list[bytes], list[str | None], list[BaseException]]:
     """Start one narrowly scoped TLS peer for a STARTTLS exchange."""
     server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server_context.load_cert_chain(TLS_CERTIFICATE, TLS_PRIVATE_KEY)
+    server_context.load_cert_chain(certificate, TLS_PRIVATE_KEY)
     received: list[bytes] = []
     server_names: list[str | None] = []
     errors: list[BaseException] = []
@@ -80,10 +84,12 @@ def start_implicit_tls_peer(
     server: socket.socket,
     greeting: bytes | None,
     command_responses: tuple[bytes, ...] = (),
+    *,
+    certificate: Path = TLS_CERTIFICATE,
 ) -> tuple[threading.Thread, list[bytes], list[str | None], list[BaseException]]:
     """Start one narrowly scoped peer that negotiates TLS before NNTP."""
     server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server_context.load_cert_chain(TLS_CERTIFICATE, TLS_PRIVATE_KEY)
+    server_context.load_cert_chain(certificate, TLS_PRIVATE_KEY)
     received: list[bytes] = []
     server_names: list[str | None] = []
     errors: list[BaseException] = []
@@ -250,6 +256,53 @@ def test_connect_tls_verifies_hostname_and_closes_failed_handshake(
     thread.join(timeout=TEST_SOCKET_TIMEOUT)
     assert not thread.is_alive()
     assert server_names == ["other.example"]
+
+
+@pytest.mark.parametrize("implicit_tls", [True, False], ids=["implicit", "starttls"])
+def test_default_tls_rejects_server_identity_present_only_in_common_name(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+    implicit_tls: bool,
+) -> None:
+    # RFC 9525 section 2 requires a service identifier outside the subject CN.
+    client, server = socket_pair
+    standard_create_default_context = ssl.create_default_context
+    monkeypatch.setattr(
+        connection_module.ssl,
+        "create_default_context",
+        lambda: standard_create_default_context(cafile=str(CN_ONLY_CERTIFICATE)),
+    )
+    if implicit_tls:
+        thread, received, server_names, _ = start_implicit_tls_peer(
+            server, b"200 ready\r\n", certificate=CN_ONLY_CERTIFICATE
+        )
+    else:
+        server.sendall(b"200 ready\r\n")
+        thread, received, server_names, _ = start_tls_peer(
+            server, None, certificate=CN_ONLY_CERTIFICATE
+        )
+
+    connection = None
+    try:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            if implicit_tls:
+                with connect_tls("news.example", port=119):
+                    pass
+            else:
+                connection = connect("news.example")
+                connection.starttls()
+        if connection is not None:
+            assert connection.closed
+        assert client.fileno() == -1
+    finally:
+        if connection is not None:
+            connection.close()
+        client.close()
+        thread.join(timeout=TEST_SOCKET_TIMEOUT)
+
+    assert not thread.is_alive()
+    assert server_names == ["news.example"]
+    assert received == ([] if implicit_tls else [b"STARTTLS\r\n"])
 
 
 @pytest.mark.parametrize("code", [400, 502])

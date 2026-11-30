@@ -228,7 +228,9 @@ not mean that the server accepted the article; it means only that non-delivery
 cannot be inferred from the exception.
 
 `connect_tls()` and `STARTTLS` use system trust, certificate verification,
-hostname verification, and SNI by default. Authentication refuses to send
+hostname verification, and SNI by default. Default identity verification
+requires a matching Subject Alternative Name. A caller-supplied TLS context
+sets its own certificate and identity policy. Authentication refuses to send
 credentials over plaintext unless the caller explicitly passes
 `allow_insecure=True`.
 `authenticate()` accepts exact `bytes` credentials or UTF-8 `str` values; its
