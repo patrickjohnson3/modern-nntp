@@ -1762,7 +1762,8 @@ def _parse_header_value(
         article_number == 0 and (not allow_zero or number_octets != b"0")
     ):
         raise ProtocolError("header value article number is out of range")
-    if b"\t" in value:
+    # RFC 3977 section 8.5.2 requires HDR servers to replace tabs.
+    if not legacy_xhdr and b"\t" in value:
         raise ProtocolError("header value contains a tab")
     if not separator:
         value = b""

@@ -179,7 +179,8 @@ with bare optional descriptors is rejected by `overview()` before sending
 ## Legacy XHDR compatibility
 
 `Connection.xhdr()` is an explicit interoperability operation based on RFC
-2980 Section 2.6; standardized `HDR` remains the primary operation. In addition
+2980 Section 2.6. It preserves tabs in header values. RFC 3977 Section 8.5.2
+requires servers to replace tabs with spaces for standardized `HDR`. In addition
 to numeric header rows, XHDR accepts the two documented no-match forms: a 221
 response followed immediately by the multiline terminator, or a sole exact
 `(none)` line followed by the terminator. Both return an empty value tuple.

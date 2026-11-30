@@ -450,22 +450,22 @@ def test_xhdr_compatibility_parses_numeric_range_independently_from_hdr(
         b"200 server ready\r\n"
         b"211 2 20 21 example.group\r\n"
         b"221 legacy headers follow\r\n"
-        b"20   first,second\r\n"
+        b"20   first\tsecond\r\n"
         b"21 legacy-\xff\r\n"
         b".\r\n"
     )
     connection = connect("news.example")
     connection.group("example.group")
 
-    response, values = connection.xhdr("Newsgroups", (20, 21))
+    response, values = connection.xhdr("Subject", (20, 21))
 
     assert response == StatusResponse(221, b"legacy headers follow")
     assert values == (
-        HeaderValue(20, b"first,second"),
+        HeaderValue(20, b"first\tsecond"),
         HeaderValue(21, b"legacy-\xff"),
     )
     connection.close()
-    assert_received_exact(server, b"GROUP example.group\r\nXHDR Newsgroups 20-21\r\n")
+    assert_received_exact(server, b"GROUP example.group\r\nXHDR Subject 20-21\r\n")
 
 
 @pytest.mark.parametrize("body", [b"", b"(none)\r\n"])
