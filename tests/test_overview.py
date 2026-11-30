@@ -94,7 +94,7 @@ def test_list_overview_format_accepts_case_and_legacy_metadata_names(
             "invalid mandatory metadata",
         ),
         (
-            OVERVIEW_FORMAT_BODY + b"Xref:\r\n",
+            OVERVIEW_FORMAT_BODY + b"Xref:unknown\r\n",
             "invalid additional field",
         ),
         (
@@ -103,6 +103,10 @@ def test_list_overview_format_accepts_case_and_legacy_metadata_names(
         ),
         (
             OVERVIEW_FORMAT_BODY + b"Xref:full\r\nxref:FULL\r\n",
+            "duplicate field",
+        ),
+        (
+            OVERVIEW_FORMAT_BODY + b"Xref:\r\nxref:FULL\r\n",
             "duplicate field",
         ),
         (
@@ -963,6 +967,51 @@ def test_xover_compatibility_reuses_overview_result_model_without_fallback(
     )
     connection.close()
     assert_received_exact(server, b"GROUP example.group\r\nXOVER 42\r\n")
+
+
+def test_xover_reads_legacy_value_only_headers_at_advertised_positions(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    # RFC 2980 sections 2.1.7 and 2.8 define value-only columns by position.
+    _client, server = socket_pair
+    fields = OVERVIEW_FIELDS[:5] + (
+        "Bytes:", "Lines:", "Reply-To:", "X-Note:", "Xref:FULL"
+    )
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 42 43 example.group\r\n"
+        b"215 format follows\r\n"
+        + encode_overview_format(fields)
+        + b".\r\n"
+        b"224 overview follows\r\n"
+        b"42\tSubject\tFrom\tDate\t<first@example>\t\t10\t1\treply@example\t\t"
+        b"Xref: news.example example.group:42\r\n"
+        b"43\tSubject\tFrom\tDate\t<second@example>\t\t11\t2\t\t"
+        b"X-Looks-Like-A-Header: value\tXref: news.example example.group:43\r\n"
+        b".\r\n"
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        format_response, overview_format = connection.list_overview_format()
+        assert format_response == StatusResponse(215, b"format follows")
+        assert overview_format == OverviewFormat(fields)
+        response, records = connection.xover((42, 43), overview_format)
+
+    assert response == StatusResponse(224, b"overview follows")
+    assert [record.article_number for record in records] == [42, 43]
+    assert [record.additional for record in records] == [
+        (
+            ("Reply-To:", b"reply@example"),
+            ("Xref:FULL", b"Xref: news.example example.group:42"),
+        ),
+        (
+            ("X-Note:", b"X-Looks-Like-A-Header: value"),
+            ("Xref:FULL", b"Xref: news.example example.group:43"),
+        ),
+    ]
+    assert_received_exact(
+        server, b"GROUP example.group\r\nLIST OVERVIEW.FMT\r\nXOVER 42-43\r\n"
+    )
 
 
 @pytest.mark.parametrize("status", [420, 500, 501, 502])

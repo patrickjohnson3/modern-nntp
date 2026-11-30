@@ -97,7 +97,7 @@ class OverviewFormat:
 class OverviewRecord:
     """One article's overview data.
 
-    ``additional`` holds named optional fields in wire order as descriptor
+    ``additional`` holds nonempty optional fields in wire order as descriptor
     and complete field bytes pairs. Absent fields are not synthesized.
     """
 
@@ -724,7 +724,8 @@ class Connection:
             raise ValueError("no newsgroup is selected")
         if not isinstance(overview_format, OverviewFormat):
             raise TypeError("overview format must be OverviewFormat")
-        _validate_overview_format(overview_format)
+        legacy_xover = keyword == "XOVER"
+        _validate_overview_format(overview_format, allow_value_only=legacy_xover)
 
         argument, target = _prepare_overview_target(target)
         response = self._command(keyword, argument)
@@ -743,9 +744,13 @@ class Connection:
             raise ConnectionError("connection is closed")
 
         records: list[OverviewRecord] = []
-        additional_descriptors = {
-            field.lower(): field for field in overview_format.fields[7:]
-        }
+        additional_descriptors: dict[str, str] = {}
+        value_only_fields: dict[int, str] = {}
+        for index, field in enumerate(overview_format.fields[7:]):
+            if legacy_xover and field.endswith(":"):
+                value_only_fields[index] = field
+            else:
+                additional_descriptors[field.lower()] = field
         record: OverviewRecord | None
         previous_number: int | None = None
         parse_error: ProtocolError | None = None
@@ -758,7 +763,9 @@ class Connection:
                 if parse_error is not None:
                     continue
                 try:
-                    record = _parse_overview_record(line, additional_descriptors)
+                    record = _parse_overview_record(
+                        line, additional_descriptors, value_only_fields
+                    )
                     if not _overview_target_contains(target, record.article_number):
                         raise ProtocolError(
                             "overview record article number is outside the request"
@@ -1593,16 +1600,19 @@ def _parse_group_selection(remainder: bytes) -> GroupSelection:
 
 def _parse_overview_format(body: bytes) -> OverviewFormat:
     # RFC 3977 sections 8.4 and 9.6 fix the first seven entries and define
-    # the grammar for subsequent header and metadata fields.
+    # later fields for OVER. RFC 2980 section 2.1.7 permits bare header
+    # descriptors in this same response for legacy XOVER.
     fields = () if not body else tuple(body[:-2].split(b"\r\n"))
     try:
-        _validate_overview_format_fields(fields)
+        _validate_overview_format_fields(fields, allow_value_only=True)
     except ValueError as exc:
         raise ProtocolError(str(exc)) from exc
     return OverviewFormat(tuple(field.decode("ascii") for field in fields))
 
 
-def _validate_overview_format(overview_format: OverviewFormat) -> None:
+def _validate_overview_format(
+    overview_format: OverviewFormat, *, allow_value_only: bool
+) -> None:
     fields = overview_format.fields
     if not isinstance(fields, tuple) or any(
         not isinstance(field, str) for field in fields
@@ -1612,10 +1622,12 @@ def _validate_overview_format(overview_format: OverviewFormat) -> None:
         encoded_fields = tuple(field.encode("ascii") for field in fields)
     except UnicodeEncodeError:
         raise ValueError("overview format fields must be ASCII") from None
-    _validate_overview_format_fields(encoded_fields)
+    _validate_overview_format_fields(encoded_fields, allow_value_only=allow_value_only)
 
 
-def _validate_overview_format_fields(fields: tuple[bytes, ...]) -> None:
+def _validate_overview_format_fields(
+    fields: tuple[bytes, ...], *, allow_value_only: bool
+) -> None:
     if len(fields) < 7:
         raise ValueError("overview format is missing mandatory fields")
 
@@ -1634,7 +1646,10 @@ def _validate_overview_format_fields(fields: tuple[bytes, ...]) -> None:
     ):
         raise ValueError("overview format has invalid mandatory metadata")
 
-    if any(not _is_overview_additional_field(field) for field in fields[7:]):
+    if any(
+        not _is_overview_additional_field(field, allow_value_only=allow_value_only)
+        for field in fields[7:]
+    ):
         raise ValueError("overview format has an invalid additional field")
 
     identities = {
@@ -1645,7 +1660,7 @@ def _validate_overview_format_fields(fields: tuple[bytes, ...]) -> None:
         identity = (
             ("metadata", normalized_field)
             if normalized_field.startswith(b":")
-            else ("header", normalized_field[:-5])
+            else ("header", normalized_field.partition(b":")[0])
         )
         if identity in identities:
             raise ValueError("overview format contains a duplicate field")
@@ -1653,7 +1668,7 @@ def _validate_overview_format_fields(fields: tuple[bytes, ...]) -> None:
 
 
 def _parse_overview_record(
-    line: bytes, additional_descriptors: dict[str, str]
+    line: bytes, additional_descriptors: dict[str, str], value_only_fields: dict[int, str]
 ) -> OverviewRecord:
     # RFC 3977 section 8.3 and verified erratum 1932 require all seven
     # mandatory fields after the article number, even when their values are empty.
@@ -1666,14 +1681,16 @@ def _parse_overview_record(
     line_count = _parse_overview_count(values[7], b":lines")
 
     # RFC 3977 section 8.2 permits LIST OVERVIEW.FMT to omit database fields.
-    # Optional values identify themselves; anonymous empty slots cannot safely
-    # be named from the advertised positions and must not cause padded entries.
+    # OVER fields identify themselves. Only bare legacy XOVER columns use the
+    # advertised position (RFC 2980 sections 2.1.7 and 2.8).
     additional = []
-    for value in values[8:]:
+    for index, value in enumerate(values[8:]):
         if not value:
             continue
-        descriptor = _parse_overview_additional_descriptor(value)
-        descriptor = additional_descriptors.get(descriptor.lower(), descriptor)
+        descriptor = value_only_fields.get(index)
+        if descriptor is None:
+            descriptor = _parse_overview_additional_descriptor(value)
+            descriptor = additional_descriptors.get(descriptor.lower(), descriptor)
         additional.append((descriptor, value))
 
     return OverviewRecord(
@@ -1815,9 +1832,11 @@ def _parse_overview_count(value: bytes, name: bytes) -> int | None:
         raise ProtocolError(f"overview {name.decode()} value is too large") from None
 
 
-def _is_overview_additional_field(value: bytes) -> bool:
+def _is_overview_additional_field(value: bytes, *, allow_value_only: bool) -> bool:
     if value.startswith(b":"):
         return _is_metadata_name(value)
+    if allow_value_only and value.endswith(b":"):
+        return _is_header_name(value[:-1])
     return value.lower().endswith(b":full") and _is_header_name(value[:-5])
 
 

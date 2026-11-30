@@ -67,9 +67,9 @@ the error is reported so the connection remains synchronized.
 The advertised overview format is explicit input and is not cached: RFC 3977
 permits `LIST OVERVIEW.FMT` to return different results within one session.
 Callers can therefore choose when to rediscover it without hidden stale state.
-A caller-created format remains a simple immutable value, but the same grammar
-used for format discovery validates it before any `OVER` command is sent.
-Only the eight mandatory response fields have fixed positions. Optional fields
+A caller-created format remains a simple immutable value. Each overview
+command validates the format before sending the request. For `OVER`, only the
+eight mandatory response fields have fixed positions. Optional fields
 identify themselves because the advertised format can omit database fields.
 `OverviewRecord.additional` contains received, named optional fields in wire
 order, including unadvertised fields. Known descriptors retain the spelling
@@ -90,11 +90,12 @@ server supplies the required field position without a value. Overview itself
 does not expose a stream because its bounded-range use and immutable record
 result do not require one.
 
-The legacy `XOVER` interoperability method deliberately shares the overview
-parsing and result path, but callers must choose it explicitly; a rejected
-`OVER` does not trigger a hidden fallback. `HDR` field results are accumulated
-eagerly into immutable `HeaderValue` records while each multiline row is
-parsed as it arrives. Header-derived values remain bytes. The narrowly scoped
+The explicit legacy `XOVER` interoperability method shares the overview
+result path. It also accepts bare optional header descriptors from RFC 2980
+and uses their advertised positions to identify value-only columns. `HDR`
+field results are accumulated eagerly into immutable `HeaderValue` records
+while each multiline row is parsed. Header-derived values remain bytes. The
+narrowly scoped
 legacy `XHDR` method uses the same result model for numeric ranges and the
 current article; its Message-ID form is omitted because that obsolete form
 changes the row identifier from an article number to a Message-ID and is not

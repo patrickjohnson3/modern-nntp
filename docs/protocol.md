@@ -165,6 +165,13 @@ null-field convention applies to legacy `XOVER` under RFC 2980 Section 2.8.
 metadata is present and `None` when its mandatory field has no value. A reported
 zero remains the integer zero.
 
+For interoperability with RFC 2980 Sections 2.1.7 and 2.8,
+`list_overview_format()` also accepts bare optional header descriptors such as
+`Reply-To:`. `xover()` uses the advertised position for those value-only columns
+and returns the original descriptor and field bytes when present. A format
+with bare optional descriptors is rejected by `overview()` before sending
+`OVER`.
+
 ## Legacy XHDR compatibility
 
 `Connection.xhdr()` is an explicit interoperability operation based on RFC
