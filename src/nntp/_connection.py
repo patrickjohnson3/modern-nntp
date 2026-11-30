@@ -958,8 +958,23 @@ class Connection:
             # Generic failures remain inspectable, but no response makes the
             # connection reusable after the shutdown attempt.
             response = self._command("QUIT")
+            sock = self._socket
             if response.code != 205:
                 self._require_failure_response(response, "QUIT")
+            elif isinstance(sock, ssl.SSLSocket):
+                self._check_aborted()
+                # RFC 5246 section 7.2.1 and RFC 9846 section 6.1 require
+                # close_notify. The complete 205 lets us close without waiting
+                # for the peer's TLS alert. Keep the socket published for abort.
+                try:
+                    sock.setblocking(False)
+                    raw_socket = sock.unwrap()
+                    if raw_socket is not sock:
+                        raw_socket.close()
+                except OSError:
+                    # TLS may need another I/O step or the peer may be gone.
+                    # That does not change the completed NNTP exchange.
+                    pass
             with self._completion():
                 return response
         finally:

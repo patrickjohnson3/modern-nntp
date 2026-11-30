@@ -90,8 +90,12 @@ context of the command, because the presence and format of following data are
 command-specific.
 
 RFC 3977 Section 5.4 defines `QUIT` as the orderly session shutdown command and
-`205` as its successful response. The server then closes its side; the client
-does not wait for a second EOF indication before releasing its transport.
+`205` as its successful response. After `205` over TLS, the client attempts to
+send `close_notify` without waiting for the peer's TLS alert, as permitted by
+[RFC 5246 Section 7.2.1](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.2.1)
+and [RFC 9846 Section 6.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.1).
+If the transport cannot finish that write immediately, local cleanup still
+proceeds and `quit()` returns the confirmed `205` unless `abort()` wins.
 Section 3.2.1 requires clients to be prepared for generic failure responses,
 which remain inspectable even though a conforming server sends only `205` for
 the argument-free command. Every `quit()` outcome closes the local connection;

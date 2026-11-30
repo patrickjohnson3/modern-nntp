@@ -240,6 +240,8 @@ credentials over plaintext unless the caller explicitly passes
 password is optional for servers that authenticate from `AUTHINFO USER` alone.
 Capabilities must be queried again after STARTTLS or successful authentication.
 `quit()` requests an orderly protocol shutdown and always closes the connection.
+After a successful TLS `QUIT`, it attempts to send `close_notify` without
+waiting for a reply.
 `close()` and context-manager exit perform local cleanup only and send no command.
 `connect()` and `connect_tls()` limit eager multiline responses to 100,000
 logical data lines and 67,108,864 logical response octets by default. The limits

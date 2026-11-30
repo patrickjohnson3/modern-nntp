@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 import nntp._connection as connection_module
-from nntp import Connection, PostError, StatusResponse, connect
+from nntp import Connection, PostError, StatusResponse, connect, connect_tls
 from tests._abort_helpers import Pause, Worker
 from tests._socket_helpers import (
     TEST_SOCKET_TIMEOUT,
@@ -424,3 +424,48 @@ def test_abort_after_tls_handshake_cannot_publish_usable_connection(
         if tls_peer is not None:
             tls_peer.close()
         connection.close()
+
+
+def test_abort_during_tls_quit_shutdown_wins_before_result_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    _client, peer = socket_pair
+    server_context = _server_context()
+
+    def negotiate() -> ssl.SSLSocket:
+        tls_peer = server_context.wrap_socket(peer, server_side=True)
+        tls_peer.sendall(b"200 ready\r\n")
+        return tls_peer
+
+    server = Worker(negotiate)
+    with connect_tls("news.example", port=119, context=_client_context()) as connection:
+        tls_client = connection._socket
+        assert isinstance(tls_client, ssl.SSLSocket)
+        unwrap = tls_client.unwrap
+        shutdown = Pause()
+
+        def paused_unwrap() -> socket.socket:
+            shutdown()
+            return unwrap()
+
+        monkeypatch.setattr(tls_client, "unwrap", paused_unwrap)
+        with server.join() as tls_peer:
+            owner = Worker(connection.quit)
+            aborter = None
+            try:
+                assert_received_prefix(tls_peer, b"QUIT\r\n")
+                tls_peer.sendall(b"205 closing connection\r\n")
+                shutdown.wait()
+                aborter = Worker(connection.abort)
+                aborter.join(timeout=2)
+                assert connection.closed
+                shutdown.release.set()
+                assert isinstance(owner.error(), ConnectionAbortedError)
+                _assert_aborted(connection, tls_client)
+            finally:
+                shutdown.release.set()
+                _shutdown_peer(tls_peer)
+                owner.thread.join(TEST_SOCKET_TIMEOUT)
+                if aborter is not None:
+                    aborter.thread.join(TEST_SOCKET_TIMEOUT)

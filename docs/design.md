@@ -203,7 +203,9 @@ returning the objects; direct construction is outside the supported API.
 Connection ownership must be explicit. A client that opens a socket closes it,
 supports deterministic cleanup through a context manager, and remains safe to
 close more than once. `quit()` is the explicit protocol operation for orderly
-shutdown; `close()` and context-manager cleanup send no NNTP command. Its
+shutdown. A successful TLS `QUIT` attempts to send `close_notify` with a
+nonblocking shutdown before committing the result against abort. `close()`
+and context-manager cleanup send no NNTP command. The connection's
 read-only `closed` property reports local unusability, including abort before
 the owner has released the socket. It does not test remote-peer liveness.
 

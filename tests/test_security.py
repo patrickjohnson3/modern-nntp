@@ -9,6 +9,7 @@ import pytest
 
 import nntp._connection as connection_module
 from nntp import GreetingRejected, ProtocolError, StatusResponse, connect, connect_tls
+from tests._abort_helpers import Worker
 from tests._socket_helpers import (
     TEST_SOCKET_TIMEOUT,
     assert_received_exact,
@@ -303,6 +304,59 @@ def test_default_tls_rejects_server_identity_present_only_in_common_name(
     assert not thread.is_alive()
     assert server_names == ["news.example"]
     assert received == ([] if implicit_tls else [b"STARTTLS\r\n"])
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        ssl.TLSVersion.TLSv1_2,
+        pytest.param(
+            ssl.TLSVersion.TLSv1_3,
+            marks=pytest.mark.skipif(not ssl.HAS_TLSv1_3, reason="TLS 1.3 unavailable"),
+        ),
+    ],
+)
+def test_tls_quit_sends_close_notify_without_waiting_for_peer_alert(
+    socket_pair: tuple[socket.socket, socket.socket],
+    recorded_tls_context: tuple[ssl.SSLContext, list[ssl.SSLSocket]],
+    version: ssl.TLSVersion,
+) -> None:
+    client, server = socket_pair
+    client.settimeout(None)
+    context, wrapped = recorded_tls_context
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(TLS_CERTIFICATE, TLS_PRIVATE_KEY)
+    server_context.minimum_version = version
+    server_context.maximum_version = version
+    release_peer = threading.Event()
+
+    def serve() -> None:
+        with server_context.wrap_socket(
+            server, server_side=True, suppress_ragged_eofs=False
+        ) as peer:
+            peer.sendall(b"200 ready\r\n")
+            assert receive_test_line(peer) == b"QUIT\r\n"
+            peer.sendall(b"205 closing connection\r\n")
+            # With strict EOF handling, a bare TCP close raises SSLEOFError.
+            assert peer.recv(1) == b""
+            assert release_peer.wait(TEST_SOCKET_TIMEOUT * 2)
+
+    peer = Worker(serve)
+    owner = None
+    try:
+        connection = connect_tls("news.example", port=119, context=context)
+        owner = Worker(connection.quit)
+        assert owner.join() == StatusResponse(205, b"closing connection")
+        assert connection.closed
+        assert len(wrapped) == 1
+        assert wrapped[0].fileno() == -1
+    finally:
+        release_peer.set()
+        try:
+            peer.join()
+        finally:
+            if owner is not None:
+                owner.thread.join(TEST_SOCKET_TIMEOUT)
 
 
 @pytest.mark.parametrize("code", [400, 502])
