@@ -333,10 +333,12 @@ python -m build --outdir "$release_dist"
 ```
 
 Confirm that both archives carry the intended version. As in
-[CI's distribution check](.github/workflows/ci.yml), install the new wheel in
+[CI's distribution check][distribution-check], install the new wheel in
 the disposable environment, extract the source archive into a separate
 directory, and run `python -I -m pytest` from the extracted source. Distribute
 the verified artifacts from `"$release_dist"`.
+
+[distribution-check]: https://github.com/patrickjohnson3/modern-nntp/blob/master/.github/workflows/ci.yml
 
 ## License
 
