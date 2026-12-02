@@ -134,6 +134,41 @@ def test_hdr_message_id_rejects_article_number_without_selected_group(
     connection.close()
 
 
+def test_hdr_message_id_rejects_multiple_rows_without_losing_framing(
+    socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    # RFC 3977 section 8.5.2 permits only one row for a Message-ID request.
+    _client, server = socket_pair
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 2 10 11 example.group\r\n"
+        b"223 10 <article.10@example>\r\n"
+        b"225 headers follow\r\n"
+        b"10 first subject\r\n"
+        b"11 different subject\r\n"
+        b".\r\n"
+        b"223 10 <article.10@example>\r\n"
+    )
+    identity = ArticleIdentity(10, "<article.10@example>")
+
+    with connect("news.example") as connection:
+        _, selection = connection.group("example.group")
+        connection.stat(10)
+
+        with pytest.raises(ProtocolError, match="contains multiple values"):
+            connection.hdr("Subject", "<article.10@example>")
+
+        assert connection.closed is False
+        assert connection.selected_group == selection
+        assert connection.current_article == identity
+        assert connection.stat()[1] == identity
+
+    assert_received_exact(
+        server,
+        b"GROUP example.group\r\nSTAT 10\r\nHDR Subject <article.10@example>\r\nSTAT\r\n",
+    )
+
+
 def test_hdr_current_article_uses_confirmed_group_current_state(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
