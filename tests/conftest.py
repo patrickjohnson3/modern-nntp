@@ -9,6 +9,12 @@ import nntp._connection as connection_module
 from tests._socket_helpers import make_socket_pair
 
 
+@pytest.fixture(autouse=True)
+def disable_tls_key_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep synthetic TLS sessions out of the caller's key log."""
+    monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
+
+
 @pytest.fixture
 def socket_pair(
     monkeypatch: pytest.MonkeyPatch,
