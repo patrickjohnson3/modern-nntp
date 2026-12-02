@@ -7,9 +7,9 @@ and has zero runtime dependencies.
 
 ## Status
 
-Version `0.1.0` is the first consumable release. The project is usable for core
-reader and posting workflows, but its public API remains alpha and may change
-in later releases.
+The first tagged release is `0.1.0`. The project is usable for core reader and
+posting workflows. Its public API remains alpha and may change in later
+releases.
 
 ## Development installation
 
@@ -324,10 +324,10 @@ See [the protocol notes](docs/protocol.md) for standards decisions and
 
 ## Verify release artifacts
 
-Choose the release commit and version before building packages. Start from a
-fresh checkout of that commit and confirm that `pyproject.toml` contains the
-intended version. In a disposable environment with the development extras
-installed, build into a new directory to keep earlier builds separate.
+Choose a new version for each release. Start from a fresh checkout of the
+release commit and confirm that `pyproject.toml` contains the intended version.
+In a disposable environment with the development extras installed, build into
+a new directory to keep earlier builds separate.
 
 ```console
 release_dist=$(mktemp -d)
@@ -337,8 +337,8 @@ python -m build --outdir "$release_dist"
 Confirm that both archives carry the intended version. As in
 [CI's distribution check][distribution-check], install the new wheel in
 the disposable environment, extract the source archive into a separate
-directory, and run `python -I -m pytest` from the extracted source. Distribute
-the verified artifacts from `"$release_dist"`.
+directory, and run `python -I -m pytest` from the extracted source. Tag the same
+commit when publishing the verified artifacts from `"$release_dist"`.
 
 [distribution-check]: https://github.com/patrickjohnson3/modern-nntp/blob/master/.github/workflows/ci.yml
 
