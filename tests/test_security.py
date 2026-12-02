@@ -140,6 +140,12 @@ def trusted_test_context() -> ssl.SSLContext:
 
 
 @pytest.fixture
+def empty_default_trust(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the real default context with an empty trust store."""
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", lambda _self, _purpose: None)
+
+
+@pytest.fixture
 def recorded_tls_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[ssl.SSLContext, list[ssl.SSLSocket]]]:
@@ -205,6 +211,7 @@ def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
     assert errors == []
 
 
+@pytest.mark.usefixtures("empty_default_trust")
 def test_connect_tls_default_context_verifies_certificates_and_closes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -473,6 +480,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
     assert errors == []
 
 
+@pytest.mark.usefixtures("empty_default_trust")
 def test_starttls_default_context_verifies_certificates(
     socket_pair: tuple[socket.socket, socket.socket],
     monkeypatch: pytest.MonkeyPatch,
