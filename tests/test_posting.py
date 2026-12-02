@@ -14,7 +14,7 @@ class FailingSendSocket:
         sock: socket.socket,
         *,
         fail_on_send_call: int,
-        failure: Exception,
+        failure: BaseException,
         partial_octets: int = 0,
     ) -> None:
         self.sock = sock
@@ -44,7 +44,7 @@ def use_failing_send_socket(
     client: socket.socket,
     *,
     fail_on_send_call: int,
-    failure: Exception,
+    failure: BaseException,
     partial_octets: int = 0,
 ) -> FailingSendSocket:
     failing_socket = FailingSendSocket(
@@ -530,6 +530,34 @@ def test_post_partial_article_send_failure_invalidates_connection(
     assert_received_exact(server, b"POST\r\nSubj")
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
+
+
+def test_post_keyboard_interrupt_after_partial_send_invalidates_connection(
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, server = socket_pair
+    interruption = KeyboardInterrupt("synthetic partial article send interruption")
+    use_failing_send_socket(
+        monkeypatch,
+        client,
+        fail_on_send_call=2,
+        failure=interruption,
+        partial_octets=4,
+    )
+    server.sendall(b"200 server ready\r\n340 send article\r\n")
+
+    with connect("news.example") as connection:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            connection.post(b"Subject: partial\r\n\r\nbody\r\n")
+
+        assert caught.value is interruption
+        assert connection.closed is True
+        assert client.fileno() == -1
+        with pytest.raises(ConnectionError, match="connection is closed"):
+            connection.capabilities()
+
+    assert_received_exact(server, b"POST\r\nSubj")
 
 
 def test_post_terminator_send_failure_reports_possible_transmission(
