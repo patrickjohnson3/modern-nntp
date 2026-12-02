@@ -36,6 +36,9 @@ Issues = "https://github.com/patrickjohnson3/modern-nntp/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.ruff]
+# Keep rule discovery in the repository and infer the target from requires-python.
+
 [tool.mypy]
 # Match the minimum in project.requires-python.
 python_version = "3.10"

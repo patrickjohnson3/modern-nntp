@@ -92,7 +92,8 @@ when validating an install or build. The canonical checks are:
 ```console
 python -m ruff check .
 python -m mypy src
-python -m pytest
+env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  python -m pytest
 python -m build
 ```
 

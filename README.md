@@ -315,9 +315,13 @@ persistence, posting queue, server implementation, or feed protocol.
 ```console
 python -m ruff check .
 python -m mypy src
-python -m pytest
+env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  python -m pytest
 python -m build
 ```
+
+For disposable validation, use a clean environment and run these checks from
+the scratch checkout so the default tool caches stay with that copy.
 
 See [the protocol notes](docs/protocol.md) for standards decisions and
 [the design notes](docs/design.md) for architecture and resource behavior.
@@ -360,8 +364,9 @@ python -m build --outdir "$release_dist"
 Confirm that both archives carry the intended version. As in
 [CI's distribution check][distribution-check], install the new wheel in
 the disposable environment, extract the source archive into a separate
-directory, and run `python -I -m pytest` from the extracted source. Tag the same
-commit when publishing the verified artifacts from `"$release_dist"`.
+directory, and run the pytest command above with `python -I` from the extracted
+source. Tag the same commit when publishing the verified artifacts from
+`"$release_dist"`.
 
 [distribution-check]: https://github.com/patrickjohnson3/modern-nntp/blob/master/.github/workflows/ci.yml
 
