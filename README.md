@@ -15,8 +15,8 @@ releases.
 
 ```console
 python -m venv .venv
+.venv/bin/python -m pip --require-virtualenv install -e ".[dev]"
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
 ```
 
 Python 3.10 or newer is required. CI runs the test suite on CPython 3.10 and
@@ -322,12 +322,35 @@ python -m build
 See [the protocol notes](docs/protocol.md) for standards decisions and
 [the design notes](docs/design.md) for architecture and resource behavior.
 
+### Validate an installation plan
+
+For install or build validation, use a disposable checkout and venv in an
+environment with a scratch home directory. Pip can inherit your normal
+package index, cache, credentials, and install target even inside a venv.
+
+For a resolution-only check, run this from the disposable checkout:
+
+```console
+plan_dir=$(mktemp -d)
+env -i PATH=/usr/bin:/bin PIP_CONFIG_FILE=/dev/null NETRC=/dev/null \
+  PIP_KEYRING_PROVIDER=disabled PIP_NO_CACHE_DIR=1 \
+  PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_INDEX_URL=https://pypi.org/simple \
+  .venv/bin/python -m pip --require-virtualenv install --dry-run \
+  --ignore-installed --report "$plan_dir/install-plan.json" -e ".[dev]"
+```
+
+This resolves from public PyPI and writes the plan to a temporary directory.
+For offline validation, replace `PIP_INDEX_URL` with `PIP_NO_INDEX=1` and
+`PIP_FIND_LINKS=/path/to/approved-wheelhouse`. Pip may still run build hooks to
+obtain metadata, so use the disposable checkout even for a dry run.
+
 ## Verify release artifacts
 
 Choose a new version for each release. Start from a fresh checkout of the
 release commit and confirm that `pyproject.toml` contains the intended version.
-In a disposable environment with the development extras installed, build into
-a new directory to keep earlier builds separate.
+Use the [disposable environment and package source above](#validate-an-installation-plan)
+for dependency setup, the build, and wheel installation. Build into a new
+directory to keep earlier builds separate.
 
 ```console
 release_dist=$(mktemp -d)

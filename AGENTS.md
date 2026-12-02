@@ -84,9 +84,10 @@ documentation before implementing the behavior.
 
 ## Validation commands
 
-Run commands from the repository root in an environment with the development
-extras installed (`python -m pip install -e ".[dev]"`). The canonical checks
-are:
+Run commands from the repository root after
+[installing the development extras](README.md#development-installation).
+Use the [isolated plan procedure](README.md#validate-an-installation-plan)
+when validating an install or build. The canonical checks are:
 
 ```console
 python -m ruff check .
