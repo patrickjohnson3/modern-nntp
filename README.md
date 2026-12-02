@@ -35,7 +35,8 @@ does not automatically end library compatibility or raise the minimum version.
 ## Minimal usage
 
 Use implicit TLS to encrypt the connection and verify the server's certificate
-and hostname before reading its greeting.
+and hostname before reading its greeting. Replace `news.example` with your
+server's hostname. The example counts article octets one line at a time.
 
 ```python
 from nntp import connect_tls
@@ -73,7 +74,8 @@ with connect_tls("news.example", timeout=10) as client:
             )
             if content is not None:
                 with content:
-                    article_bytes = b"".join(content)
+                    article_octets = sum(len(line) for line in content)
+                print(f"Read {article_octets} article octets")
 
     response = client.quit()
     if response.code != 205:
