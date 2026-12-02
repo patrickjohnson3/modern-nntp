@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 import nntp._connection as connection_module
-from nntp import GreetingRejected, ProtocolError, StatusResponse, connect, connect_tls
+from nntp import (
+    GreetingRejected,
+    ProtocolError,
+    ResponseLimitError,
+    StatusResponse,
+    connect,
+    connect_tls,
+)
 from tests._abort_helpers import Worker
 from tests._socket_helpers import (
     TEST_SOCKET_TIMEOUT,
@@ -208,6 +215,42 @@ def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
     assert addresses == [(("news.example", 563), 4.5)]
     assert received == [b"AUTHINFO USER test-user\r\n"]
     assert server_names == ["news.example"]
+    assert errors == []
+
+
+def test_connect_tls_enforces_configured_response_octet_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_tls_context: tuple[ssl.SSLContext, list[ssl.SSLSocket]],
+) -> None:
+    context, wrapped = recorded_tls_context
+    client, server = make_socket_pair()
+    monkeypatch.setattr(
+        connection_module.socket, "create_connection", lambda address, timeout=None: client
+    )
+    thread, received, _server_names, errors = start_implicit_tls_peer(
+        server,
+        b"200 implicit TLS ready\r\n",
+        (b"101 capabilities follow\r\nVERSION 2\r\nREADER\r\n.\r\n",),
+    )
+
+    try:
+        # The data lines total 19 logical octets, including their CRLFs.
+        with connect_tls(
+            "news.example", context=context, max_response_octets=18
+        ) as connection:
+            with pytest.raises(ResponseLimitError) as caught:
+                connection.capabilities()
+
+            assert caught.value.limit_name == "max_response_octets"
+            assert caught.value.limit == 18
+            assert connection.closed is True
+            assert len(wrapped) == 1
+            assert wrapped[0].fileno() == -1
+    finally:
+        client.close()
+        thread.join(timeout=TEST_SOCKET_TIMEOUT)
+    assert not thread.is_alive()
+    assert received == [b"CAPABILITIES\r\n"]
     assert errors == []
 
 
