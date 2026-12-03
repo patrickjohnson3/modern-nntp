@@ -184,7 +184,11 @@ def recorded_tls_context(
 
 def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    # Use the real default trust loader with fixture trust, not the host store.
+    monkeypatch.setenv("SSL_CERT_FILE", str(TLS_CERTIFICATE))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
     client, server = make_socket_pair()
     addresses: list[tuple[tuple[str, int], float | None]] = []
 
@@ -201,9 +205,7 @@ def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
         (b"281 authenticated\r\n",),
     )
 
-    connection = connect_tls(
-        "news.example", timeout=4.5, context=trusted_test_context()
-    )
+    connection = connect_tls("news.example", timeout=4.5)
 
     assert connection.greeting == StatusResponse(200, b"implicit TLS ready")
     assert connection.greeting_allows_posting is True
