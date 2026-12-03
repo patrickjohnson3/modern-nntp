@@ -338,6 +338,19 @@ def test_abort_during_starttls_socket_handoff_cannot_miss_live_socket(
     wrap = context.wrap_socket
     wrapped: list[ssl.SSLSocket] = []
     handoff = Pause()
+    abort_waiting = threading.Event()
+    original_lock = connection._lifecycle_lock
+    original_shutdown = socket.socket.shutdown
+    shutdowns: list[tuple[socket.socket, int]] = []
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if not original_lock.acquire(blocking=False):
+                abort_waiting.set()
+                original_lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            original_lock.release()
 
     def wrap_socket(*args, **kwargs) -> ssl.SSLSocket:
         tls_socket = wrap(*args, **kwargs)
@@ -345,14 +358,15 @@ def test_abort_during_starttls_socket_handoff_cannot_miss_live_socket(
         handoff()
         return tls_socket
 
+    def shutdown(sock: socket.socket, how: int) -> None:
+        shutdowns.append((sock, how))
+        original_shutdown(sock, how)
+
+    monkeypatch.setattr(connection, "_lifecycle_lock", ObservedLock())
     monkeypatch.setattr(context, "wrap_socket", wrap_socket)
+    monkeypatch.setattr(socket.socket, "shutdown", shutdown)
     worker = Worker(lambda: connection.starttls(context))
     aborter = None
-    abort_started = threading.Event()
-
-    def abort() -> None:
-        abort_started.set()
-        connection.abort()
 
     try:
         assert_received_prefix(peer, b"STARTTLS\r\n")
@@ -360,10 +374,13 @@ def test_abort_during_starttls_socket_handoff_cannot_miss_live_socket(
         handoff.wait()
         assert client.fileno() == -1
         assert wrapped[0].fileno() != -1
-        aborter = Worker(abort)
-        assert abort_started.wait(TEST_SOCKET_TIMEOUT)
+        # The controller must reach the contended lock while the raw socket
+        # is detached and the owner has not yet published its replacement.
+        aborter = Worker(connection.abort)
+        assert abort_waiting.wait(TEST_SOCKET_TIMEOUT), "abort did not contend for handoff"
         handoff.release.set()
         aborter.join(timeout=2)
+        assert shutdowns == [(wrapped[0], socket.SHUT_RDWR)]
         assert isinstance(worker.error(timeout=2), ConnectionAbortedError)
         _assert_aborted(connection, wrapped[0])
     finally:
