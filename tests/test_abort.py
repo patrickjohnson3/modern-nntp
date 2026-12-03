@@ -129,18 +129,26 @@ def test_abort_is_terminal_and_idempotent_without_performing_owner_cleanup(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
     client, peer = socket_pair
-    peer.sendall(b"200 server ready\r\n211 1 7 7 example.group\r\n")
+    peer.sendall(
+        b"200 server ready\r\n"
+        b"281 authenticated\r\n"
+        b"211 1 7 7 example.group\r\n"
+    )
     connection = connect("news.example")
+    assert connection.authenticate(b"synthetic-user", allow_insecure=True).code == 281
+    assert connection.authenticated is True
     connection.group("example.group")
     selection = connection._selected_group
 
     Worker(connection.abort).join()
+    assert connection.authenticated is False
     connection.abort()
 
     assert connection.closed is True
     assert connection.selected_group is None
     assert connection.current_article is None
     assert connection.authenticated is False
+
     # The controller hides stale state but leaves cleanup to the owner.
     assert connection._selected_group is selection
     assert client.fileno() != -1
@@ -149,7 +157,9 @@ def test_abort_is_terminal_and_idempotent_without_performing_owner_cleanup(
     connection.abort()
     assert client.fileno() == -1
     assert connection._selected_group is None
-    assert_received_exact(peer, b"GROUP example.group\r\n")
+    assert_received_exact(
+        peer, b"AUTHINFO USER synthetic-user\r\nGROUP example.group\r\n"
+    )
 
 
 def test_abort_after_normal_close_is_harmless(
