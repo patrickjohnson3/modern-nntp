@@ -368,6 +368,32 @@ def test_materializing_session_and_list_commands_obey_line_limit(
     assert_received_exact(server, command)
 
 
+def test_list_active_obeys_response_octet_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = b"one.group 1 1 y\r\ntwo.group 1 1 y\r\n"
+    limit = len(rows) - 1
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 server ready\r\n",
+        b"215 active groups follow\r\n",
+        rows + b".\r\n",
+    )
+
+    with connect(
+        "news.example", max_response_lines=10, max_response_octets=limit
+    ) as connection:
+        assert_limit_failure(
+            connection,
+            connection.list_active,
+            limit_name="max_response_octets",
+            limit=limit,
+        )
+        assert scripted.closed is True
+
+    assert scripted.sent == b"LIST ACTIVE\r\n"
+
+
 @pytest.mark.parametrize(
     ("method_name", "keyword"), [("overview", b"OVER"), ("xover", b"XOVER")]
 )
