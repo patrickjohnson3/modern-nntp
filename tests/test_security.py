@@ -750,12 +750,23 @@ def test_authenticate_user_pass_over_tls_preserves_selected_article_state(
     _, selection = connection.group("example.group")
     _, identity = connection.stat(10)
 
-    response = connection.authenticate("test-only-user", "test-only-passphrase")
+    username, password = "test-only-user", "test-only-passphrase"
+    response = connection.authenticate(username, password)
 
     assert response == StatusResponse(281, b"")
     assert connection.authenticated is True
     assert connection.selected_group == selection
     assert connection.current_article == identity
+    # An ordinary object repr would not reveal a saved credential or command.
+    markers = (username.encode(), password.encode())
+    for value in vars(connection).values():
+        if isinstance(value, str):
+            value = value.encode()
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            octets = bytes(value)
+            assert not any(marker in octets for marker in markers), (
+                "credential retained in live connection state"
+            )
     assert connection._command("DATE").code == 111
     assert "test-only-user" not in repr(response)
     assert "test-only-passphrase" not in repr(response)
