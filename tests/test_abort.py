@@ -83,6 +83,31 @@ def _observe_next_recv(
     return receiving
 
 
+def _coalesce_queued_response(
+    monkeypatch: pytest.MonkeyPatch, client: socket.socket, octets: int
+) -> None:
+    """Make the test's preloaded response available as one read when it fits."""
+    original_recv = socket.socket.recv
+    remaining = octets
+
+    def recv(sock: socket.socket, size: int, flags: int = 0) -> bytes:
+        nonlocal remaining
+        if sock is not client or not remaining:
+            return original_recv(sock, size, flags)
+
+        wanted = min(size, remaining)
+        data = bytearray()
+        while len(data) < wanted:
+            chunk = original_recv(sock, wanted - len(data), flags)
+            if not chunk:
+                break
+            data.extend(chunk)
+        remaining -= len(data)
+        return bytes(data)
+
+    monkeypatch.setattr(socket.socket, "recv", recv)
+
+
 @pytest.mark.parametrize("timeout", [None, 30.0])
 @pytest.mark.parametrize("command", ["group", "quit"])
 def test_abort_wakes_real_plaintext_read_and_owner_releases_socket(
@@ -215,12 +240,16 @@ def test_abort_during_article_read_never_returns_a_successful_prefix(
 
 @pytest.mark.parametrize("consumed_lines", [0, 1, 2])
 def test_abort_preserves_parser_ownership_and_rejects_buffered_article_completion(
-    socket_pair: tuple[socket.socket, socket.socket], consumed_lines: int
+    socket_pair: tuple[socket.socket, socket.socket],
+    monkeypatch: pytest.MonkeyPatch,
+    consumed_lines: int,
 ) -> None:
     client, peer = socket_pair
     peer.sendall(b"200 server ready\r\n")
     connection = connect("news.example")
-    peer.sendall(b"222 0 <article@example>\r\nfirst\r\nsecond\r\n.\r\n")
+    response = b"222 0 <article@example>\r\nfirst\r\nsecond\r\n.\r\n"
+    peer.sendall(response)
+    _coalesce_queued_response(monkeypatch, client, len(response))
     _response, _identity, content = connection.body("<article@example>")
     assert content is not None
     for _ in range(consumed_lines):
@@ -290,7 +319,9 @@ def test_abort_between_framing_and_article_publication_cannot_yield_or_finish(
             framed()
 
     monkeypatch.setattr(connection_module, "_iter_multiline_lines", lines)
-    peer.sendall(b"222 0 <article@example>\r\nline\r\n.\r\n")
+    peer.sendall(b"222 0 <article@example>\r\nline\r\n")
+    if boundary == "terminator":
+        peer.sendall(b".\r\n")
     _response, _identity, content = connection.body("<article@example>")
     assert content is not None
     if boundary == "terminator":
@@ -378,7 +409,9 @@ def test_abort_during_eager_parse_rejects_accumulated_and_buffered_results(
     client, peer = socket_pair
     peer.sendall(b"200 server ready\r\n")
     connection = connect("news.example")
-    peer.sendall(b"215 active groups\r\none.group 7 1 y\r\ntwo.group 8 1 n\r\n.\r\n")
+    response = b"215 active groups\r\none.group 7 1 y\r\ntwo.group 8 1 n\r\n.\r\n"
+    peer.sendall(response)
+    _coalesce_queued_response(monkeypatch, client, len(response))
     second_row = Pause()
     original_parse = connection_module._parse_active_group
 
