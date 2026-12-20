@@ -510,6 +510,71 @@ def test_header_commands_obey_line_limit(
     )
 
 
+@pytest.mark.parametrize(
+    ("method_name", "arguments", "response", "command"),
+    [
+        pytest.param(
+            "list_active", (), b"215 groups follow\r\nexample.group 12 10 y\r\n",
+            b"LIST ACTIVE\r\n", id="active",
+        ),
+        pytest.param(
+            "overview", ((10, 12), OVERVIEW_FORMAT),
+            b"224 overview follows\r\n10\tSubject\tFrom\tDate\t<10@example>\t\t10\t1\r\n",
+            b"OVER 10-12\r\n", id="overview",
+        ),
+        pytest.param(
+            "hdr", ("Subject", (10, 12)), b"225 values follow\r\n10 first\r\n",
+            b"HDR Subject 10-12\r\n", id="header",
+        ),
+    ],
+)
+@pytest.mark.parametrize("failure", ["eof", "line-limit"])
+def test_fatal_drain_failure_takes_precedence_over_malformed_record(
+    socket_pair: tuple[socket.socket, socket.socket],
+    method_name: str,
+    arguments: tuple[object, ...],
+    response: bytes,
+    command: bytes,
+    failure: str,
+) -> None:
+    client, server = socket_pair
+    # The first row is valid, the second is semantically malformed, and the
+    # remaining framing cannot be consumed within the normal response policy.
+    tail = b"unfinished" if failure == "eof" else b"extra\r\n.\r\n"
+    server.sendall(
+        b"200 server ready\r\n"
+        b"211 3 10 12 example.group\r\n"
+        b"223 10 <10@example>\r\n"
+        + response + b"invalid\r\n" + tail
+    )
+    server.shutdown(socket.SHUT_WR)
+    with connect(
+        "news.example", max_response_lines=2 if failure == "line-limit" else None
+    ) as connection:
+        assert connection.group("example.group")[1] is not None
+        assert connection.stat(10)[1] is not None
+
+        if failure == "line-limit":
+            assert_limit_failure(
+                connection,
+                lambda: getattr(connection, method_name)(*arguments),
+                limit_name="max_response_lines",
+                limit=2,
+            )
+        else:
+            with pytest.raises(ConnectionError, match="closed before complete response line"):
+                getattr(connection, method_name)(*arguments)
+            with pytest.raises(ConnectionError, match="connection is closed"):
+                connection.capabilities()
+
+        assert connection.closed is True
+        assert connection.selected_group is None
+        assert connection.current_article is None
+        assert client.fileno() == -1
+
+    assert_received_exact(server, b"GROUP example.group\r\nSTAT 10\r\n" + command)
+
+
 def test_article_stream_uses_its_separate_caller_controlled_bounds(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:
