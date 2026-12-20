@@ -9,7 +9,17 @@
    downstream needs, continued vendor coverage such as Ubuntu Pro, and
    demonstrated maintenance cost before changing the minimum.
 
-2. **Deferred: consolidate selection-state mutations.** Revisit when next
+2. **Deferred: bound outstanding DNS lookups.** A deadline-enabled connection
+   can leave its daemon resolver running after a timeout, as documented in
+   [ownership and interruption](docs/design.md#ownership-and-interruption).
+   Eight sequential attempts against a blocked resolver left eight helpers
+   running until the resolver was released. Revisit when downstream retry
+   patterns justify bounding outstanding lookups. Consider deadline-aware
+   admission with a fixed capacity, including the wait for capacity in the
+   establishment deadline. Preserve daemon-thread shutdown behavior and weigh
+   contention between independent connection attempts.
+
+3. **Deferred: consolidate selection-state mutations.** Revisit when next
    changing selection behavior. Several paths in `src/nntp/_connection.py`
    clear the selected group and reset the article cursor together. A small
    private helper could keep those mutations consistent. Leave each command's
@@ -20,7 +30,7 @@
    Use the existing selection, rejection, navigation, and cleanup tests to verify
    any future change.
 
-3. **Deferred: reduce article-line copies.** In `src/nntp/_connection.py`,
+4. **Deferred: reduce article-line copies.** In `src/nntp/_connection.py`,
    `_read_line()` materializes a line, `_iter_multiline_lines()` copies it to
    remove CRLF, and `ArticleContent.__next__()` copies it again to restore CRLF.
    These copies can coexist while iteration is suspended. Consider preserving
@@ -30,7 +40,7 @@
    shared private framing contract; verify article and eager-response behavior
    together, without introducing a public buffer-ownership API.
 
-4. **Deferred: reduce POST write fragmentation.** `_send_post_article()` in
+5. **Deferred: reduce POST write fragmentation.** `_send_post_article()` in
    `src/nntp/_connection.py` calls `sendall()` for each physical line even though
    its input is already contiguous. Consider sending larger spans between
    dot-stuffing points without allocating another complete article. First decide
