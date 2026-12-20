@@ -1,3 +1,3 @@
-include AGENTS.md
+include AGENTS.md TODO.md
 recursive-include docs *.md
 recursive-include tests *.py *.pem

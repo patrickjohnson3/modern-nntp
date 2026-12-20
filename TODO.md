@@ -4,7 +4,7 @@
   `abort()` only after `connect()` or `connect_tls()` returns. Shutting down
   Astra during initial connection setup can leave it waiting for the worker,
   delaying SQLite cleanup and release of the database lock. As documented in
-  [ownership and interruption](design.md#ownership-and-interruption), socket
+  [ownership and interruption](docs/design.md#ownership-and-interruption), socket
   timeouts do not impose an overall establishment deadline. Provide optional
   cancellation or an enforceable deadline covering DNS resolution, TCP setup,
   implicit TLS negotiation, and greeting reception. Preserve TLS certificate
@@ -16,7 +16,7 @@
   clear the selected group and reset the article cursor together. A small
   private helper could keep those mutations consistent. Leave each command's
   response-code decisions local and avoid a general state machine.
-  Preserve the [expired-current-article behavior](protocol.md#expired-current-articles):
+  Preserve the [expired-current-article behavior](docs/protocol.md#expired-current-articles):
   `423` on an implicit article request clears the known identity while retaining
   the cursor and its number when known, whereas `420` invalidates the cursor.
   Use the existing selection, rejection, navigation, and cleanup tests to verify
@@ -38,7 +38,7 @@
   dot-stuffing points without allocating another complete article. First decide
   timeout behavior: the socket timeout applies to an entire `sendall()` call,
   so batching changes its granularity. Preserve full preflight validation,
-  exact framing, and the [POST failure boundary](protocol.md#post-failure-boundary).
+  exact framing, and the [POST failure boundary](docs/protocol.md#post-failure-boundary).
   Failure tests should target the relevant protocol write rather than depend on
   an incidental send-call count. Measure the benefit before adding batching policy.
 
