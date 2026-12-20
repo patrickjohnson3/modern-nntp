@@ -256,13 +256,27 @@ the built-in exception may also denote an operating-system connection abort,
 so applications retain their own cancellation intent. Caller errors and
 process-control exceptions are not recategorized as cancellation.
 
-Connection establishment is outside this contract: the factories expose no
-connection until DNS, TCP setup, implicit TLS when requested, and greeting
-validation finish. Finite socket timeouts do not impose an overall DNS or
-multi-address establishment deadline. Applications decide how to discard and
-close a connection returned after its result became stale. Abort does not
-promise immediate interruption of CPU-bound validation or application work.
-The library creates no workers and owns no cancellation policy or retry policy.
+The factories expose no connection until DNS, TCP setup, implicit TLS when
+requested, and greeting validation finish. Both accept an optional
+`establishment_timeout` in finite non-negative seconds. A single monotonic
+deadline starts after argument validation and TLS context preparation and
+covers address resolution, all TCP address attempts, the TLS handshake, and
+receipt and validation of the greeting. The remaining budget caps each
+blocking socket operation in addition to the ordinary socket timeout.
+Exhaustion raises `TimeoutError` and the owner closes any partial transport.
+On success the ordinary socket timeout is restored. Omitting the deadline
+keeps the usual blocking connection establishment behavior.
+
+The standard-library system resolver has no interruptible deadline API. A
+deadline-enabled factory resolves addresses in one daemon thread and waits
+only for the remaining budget. A timed-out lookup may continue until the
+system resolver returns, but it cannot open an NNTP connection or delay
+Python process exit. Repeated timed-out attempts can leave outstanding
+lookups; retry policy belongs to the application. TCP setup, TLS, greeting
+parsing, and cleanup remain with the factory's caller. No background worker
+owns a connection or a response iterator. Applications decide how to close
+connections that become stale after establishment. Abort applies to established
+connections and does not promise immediate interruption of CPU-bound work.
 
 ## Security
 

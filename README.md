@@ -168,12 +168,39 @@ still reach the caller. If abort wins, the operation raises instead of
 publishing success. Bytes already yielded cannot be retracted, and abort does
 not undo server-side effects or imply that a posted article was not accepted.
 
-The guarantee starts after `connect()` or `connect_tls()` returns. DNS, TCP
-connection establishment, implicit TLS negotiation, and the greeting wait
-cannot be interrupted through `abort()`. Use finite timeouts and discard stale
-connection results in the application; a socket timeout is not an overall DNS
-or connection-establishment deadline. Abort also does not immediately interrupt
-CPU-bound work such as validation of caller-provided article bytes.
+The `abort()` guarantee starts after `connect()` or `connect_tls()` returns.
+Abort also does not immediately interrupt CPU-bound work such as validation of
+caller-provided article bytes.
+
+### Bound connection establishment
+
+Both factories accept a keyword-only `establishment_timeout` in seconds to
+bound the whole network establishment operation independently of `timeout`.
+This allows up to five seconds per socket operation and fifteen seconds for
+establishment.
+
+```python
+from nntp import connect_tls
+
+with connect_tls("news.example", timeout=5, establishment_timeout=15) as client:
+    response, capabilities = client.capabilities()
+```
+
+The deadline covers name resolution, all TCP address attempts, implicit TLS
+negotiation, and receipt and validation of the greeting. It starts after local
+argument validation and TLS context preparation. Each TCP, TLS, and greeting
+I/O wait uses the smaller of the ordinary socket timeout and the remaining
+budget. Expiration raises built-in `TimeoutError` and closes any partially
+established transport. After success, the ordinary socket timeout applies to later
+operations. Omit `establishment_timeout` or pass `None` for the usual blocking
+establishment behavior. Acceptable values are finite non-negative seconds
+within the platform's timeout range, and zero expires immediately.
+
+The operating system's DNS lookup may continue in a daemon resolver thread
+after the factory returns with a timeout. It cannot open a connection or keep
+the Python process alive. Repeated retries can leave multiple pending DNS
+lookups. Applications choose their retry policy and close any successfully
+established connection that has become stale.
 
 ## Public API
 
@@ -215,8 +242,9 @@ for `xover()` only.
 
 ## Supported operations
 
-- greeting validation, orderly `QUIT`, deterministic close, context-manager
-  ownership, and terminal cross-thread `abort()`;
+- greeting validation, optional establishment deadline, orderly `QUIT`,
+  deterministic close, context-manager ownership, and terminal cross-thread
+  `abort()`;
 - `CAPABILITIES`, `LIST ACTIVE`, `GROUP`, `LIST OVERVIEW.FMT`, and `OVER`;
 - standardized `HDR`, plus explicit `XHDR` and `XOVER` compatibility methods;
 - `STAT`, `HEAD`, `BODY`, `ARTICLE`, `NEXT`, and `LAST`;

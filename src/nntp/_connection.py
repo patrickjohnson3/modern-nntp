@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import ssl
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Lock
+from threading import TIMEOUT_MAX, Lock, Thread
+from time import monotonic
 from types import TracebackType
 
 from ._response import (
@@ -142,7 +144,7 @@ class ArticleContent(Iterator[bytes]):
             sock,
             connection._receive_buffer,
             max_line_octets=max_line_octets,
-            check_aborted=connection._check_aborted,
+            check_interrupted=connection._check_aborted,
         )
         self._complete = False
         self._closed = False
@@ -363,7 +365,7 @@ class Connection:
             transmission_started = True
             _send_post_article(sock, article)
             final = _receive_status_response(
-                sock, self._receive_buffer, check_aborted=self._check_aborted
+                sock, self._receive_buffer, check_interrupted=self._check_aborted
             )
             if final.code != 240 and final.classification.value not in (4, 5):
                 self.close()
@@ -936,7 +938,7 @@ class Connection:
                 self._receive_buffer,
                 max_response_lines=self._max_response_lines,
                 max_response_octets=self._max_response_octets,
-                check_aborted=self._check_aborted,
+                check_interrupted=self._check_aborted,
             )
         except BaseException as exc:
             self._close_after_failure(exc)
@@ -948,7 +950,7 @@ class Connection:
             self._receive_buffer,
             max_response_lines=self._max_response_lines,
             max_response_octets=self._max_response_octets,
-            check_aborted=self._check_aborted,
+            check_interrupted=self._check_aborted,
         )
 
     def quit(self) -> StatusResponse:
@@ -1011,7 +1013,7 @@ class Connection:
         try:
             sock.sendall(command_line)
             response = _receive_status_response(
-                sock, self._receive_buffer, check_aborted=self._check_aborted
+                sock, self._receive_buffer, check_interrupted=self._check_aborted
             )
         except BaseException as exc:
             self._close_after_failure(exc)
@@ -1260,22 +1262,26 @@ def connect(
     port: int = _DEFAULT_PORT,
     timeout: float | None = None,
     *,
+    establishment_timeout: float | None = None,
     max_response_lines: int | None = _DEFAULT_MAX_RESPONSE_LINES,
     max_response_octets: int | None = _DEFAULT_MAX_RESPONSE_OCTETS,
 ) -> Connection:
-    """Open a blocking TCP connection and validate its initial greeting."""
+    """Open TCP and validate the greeting, optionally within one deadline."""
     max_response_lines = _validate_response_limit(
         max_response_lines, "max_response_lines"
     )
     max_response_octets = _validate_response_limit(
         max_response_octets, "max_response_octets"
     )
-    sock = socket.create_connection((host, port), timeout)
+    deadline = _establishment_deadline(establishment_timeout)
+    sock = _connect_socket(host, port, timeout, deadline)
     try:
         return _receive_greeting(
             sock,
             host,
             tls_active=False,
+            deadline=deadline,
+            timeout=timeout,
             max_response_lines=max_response_lines,
             max_response_octets=max_response_octets,
         )
@@ -1290,10 +1296,11 @@ def connect_tls(
     timeout: float | None = None,
     context: ssl.SSLContext | None = None,
     *,
+    establishment_timeout: float | None = None,
     max_response_lines: int | None = _DEFAULT_MAX_RESPONSE_LINES,
     max_response_octets: int | None = _DEFAULT_MAX_RESPONSE_OCTETS,
 ) -> Connection:
-    """Open an implicit-TLS NNTP connection and validate its greeting."""
+    """Open implicit TLS and validate the greeting within an optional deadline."""
     if context is not None and not isinstance(context, ssl.SSLContext):
         raise TypeError("context must be an ssl.SSLContext")
     max_response_lines = _validate_response_limit(
@@ -1304,26 +1311,117 @@ def connect_tls(
     )
 
     tls_context = context if context is not None else _default_tls_context()
-    sock = socket.create_connection((host, port), timeout)
+    deadline = _establishment_deadline(establishment_timeout)
+    sock = _connect_socket(host, port, timeout, deadline)
     try:
         # RFC 8143 sections 3.3, A.2, and A.5 require immediate TLS on the
         # dedicated service, SNI, and identity verification for the host.
-        tls_sock = tls_context.wrap_socket(sock, server_hostname=host)
+        if deadline is None:
+            tls_sock = tls_context.wrap_socket(sock, server_hostname=host)
+        else:
+            tls_sock = tls_context.wrap_socket(
+                sock, server_hostname=host, do_handshake_on_connect=False
+            )
     except BaseException:
         sock.close()
         raise
 
     try:
+        if deadline is not None:
+            _set_establishment_timeout(tls_sock, timeout, deadline)
+            tls_sock.do_handshake()
         return _receive_greeting(
             tls_sock,
             host,
             tls_active=True,
+            deadline=deadline,
+            timeout=timeout,
             max_response_lines=max_response_lines,
             max_response_octets=max_response_octets,
         )
     except BaseException:
         tls_sock.close()
         raise
+
+
+def _establishment_deadline(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
+        raise TypeError("establishment_timeout must be a number or None")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("establishment_timeout must be finite and non-negative")
+    if timeout > TIMEOUT_MAX:
+        raise OverflowError("establishment_timeout exceeds platform timeout limit")
+    return monotonic() + timeout
+
+
+def _remaining_establishment_time(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("connection establishment deadline expired")
+    return remaining
+
+
+def _set_establishment_timeout(
+    sock: socket.socket, timeout: float | None, deadline: float
+) -> None:
+    remaining = _remaining_establishment_time(deadline)
+    sock.settimeout(remaining if timeout is None else min(timeout, remaining))
+
+
+def _connect_socket(
+    host: str, port: int, timeout: float | None, deadline: float | None
+) -> socket.socket:
+    if deadline is None:
+        return socket.create_connection((host, port), timeout)
+
+    # getaddrinfo has no portable timeout or cancellation API. Only this
+    # lookup may outlive the caller, and it owns no NNTP transport. A daemon
+    # resolver cannot delay interpreter shutdown after the deadline expires.
+    addresses: Sequence[tuple[int, int, int, str, tuple[object, ...]]] = ()
+    resolution_error: BaseException | None = None
+
+    def resolve() -> None:
+        nonlocal addresses, resolution_error
+        try:
+            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except BaseException as exc:  # noqa: BLE001 -- relay to the waiting caller.
+            resolution_error = exc
+
+    _remaining_establishment_time(deadline)
+    resolver = Thread(target=resolve, daemon=True)
+    resolver.start()
+    resolver.join(_remaining_establishment_time(deadline))
+    if resolver.is_alive():
+        raise TimeoutError("connection establishment deadline expired")
+    _remaining_establishment_time(deadline)
+    if resolution_error is not None:
+        raise resolution_error
+
+    # Preserve resolver order and try each TCP address with the same deadline,
+    # without resolving again or granting a fresh budget to another address.
+    last_error: OSError | None = None
+    for family, kind, protocol, _, address in addresses:
+        _remaining_establishment_time(deadline)
+        sock = None
+        try:
+            sock = socket.socket(family, kind, protocol)
+            sock.settimeout(timeout)
+            _set_establishment_timeout(sock, timeout, deadline)
+            sock.connect(address)
+            _remaining_establishment_time(deadline)
+            return sock
+        except BaseException as exc:
+            if sock is not None:
+                sock.close()
+            if not isinstance(exc, OSError):
+                raise
+            _remaining_establishment_time(deadline)
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise OSError("getaddrinfo returned no addresses")
 
 
 def _default_tls_context() -> ssl.SSLContext:
@@ -1338,11 +1436,23 @@ def _receive_greeting(
     host: str,
     *,
     tls_active: bool,
+    deadline: float | None,
+    timeout: float | None,
     max_response_lines: int | None,
     max_response_octets: int | None,
 ) -> Connection:
     receive_buffer = bytearray()
-    greeting = _receive_status_response(sock, receive_buffer)
+    if deadline is None:
+        greeting = _receive_status_response(sock, receive_buffer)
+    else:
+
+        def check_deadline() -> None:
+            _set_establishment_timeout(sock, timeout, deadline)
+
+        greeting = _receive_status_response(
+            sock, receive_buffer, check_interrupted=check_deadline
+        )
+        _remaining_establishment_time(deadline)
 
     # RFC 3977 section 5.1 permits only these four greeting codes, including
     # after RFC 8143 implicit TLS negotiation has completed.
@@ -1356,6 +1466,9 @@ def _receive_greeting(
         )
         connection._receive_buffer = receive_buffer
         connection._tls_active = tls_active
+        if deadline is not None:
+            sock.settimeout(timeout)
+            _remaining_establishment_time(deadline)
         return connection
     if greeting.code in (400, 502):
         raise GreetingRejected(greeting)
@@ -2007,11 +2120,11 @@ def _receive_status_response(
     sock: socket.socket,
     receive_buffer: bytearray,
     *,
-    check_aborted: Callable[[], None] | None = None,
+    check_interrupted: Callable[[], None] | None = None,
 ) -> StatusResponse:
     # RFC 3977 section 3.1 includes CRLF in this 512-octet limit.
     line = _read_line(
-        sock, receive_buffer, _MAX_STATUS_LINE_OCTETS, check_aborted=check_aborted
+        sock, receive_buffer, _MAX_STATUS_LINE_OCTETS, check_interrupted=check_interrupted
     )
     try:
         return parse_status_line(line)
@@ -2025,7 +2138,7 @@ def _receive_multiline_body(
     *,
     max_response_lines: int | None = None,
     max_response_octets: int | None = None,
-    check_aborted: Callable[[], None] | None = None,
+    check_interrupted: Callable[[], None] | None = None,
 ) -> bytes:
     # RFC 3977 section 3.1.1 defines dot-stuffing and the exact terminator,
     # and explicitly places no generic length limit on multiline data lines.
@@ -2035,7 +2148,7 @@ def _receive_multiline_body(
         receive_buffer,
         max_response_lines=max_response_lines,
         max_response_octets=max_response_octets,
-        check_aborted=check_aborted,
+        check_interrupted=check_interrupted,
     ):
         body.extend(content)
         body.extend(b"\r\n")
@@ -2049,7 +2162,7 @@ def _iter_multiline_lines(
     max_line_octets: int | None = None,
     max_response_lines: int | None = None,
     max_response_octets: int | None = None,
-    check_aborted: Callable[[], None] | None = None,
+    check_interrupted: Callable[[], None] | None = None,
 ) -> Iterator[bytes]:
     response_lines = 0
     response_octets = 0
@@ -2079,7 +2192,7 @@ def _iter_multiline_lines(
                 sock,
                 receive_buffer,
                 None if read_limit is None else read_limit[0],
-                check_aborted=check_aborted,
+                check_interrupted=check_interrupted,
             )
         except ProtocolError as exc:
             if read_limit is None:
@@ -2129,12 +2242,12 @@ def _read_line(
     receive_buffer: bytearray,
     max_octets: int | None = None,
     *,
-    check_aborted: Callable[[], None] | None = None,
+    check_interrupted: Callable[[], None] | None = None,
 ) -> bytes:
     search_start = 0
     while True:
-        if check_aborted is not None:
-            check_aborted()
+        if check_interrupted is not None:
+            check_interrupted()
         newline = receive_buffer.find(b"\n", search_start)
         if newline >= 0:
             line_end = newline + 1

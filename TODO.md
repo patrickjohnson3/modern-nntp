@@ -1,16 +1,5 @@
 # TODO
 
-- [ ] **Support interruption during connection establishment.** Astra can call
-  `abort()` only after `connect()` or `connect_tls()` returns. Shutting down
-  Astra during initial connection setup can leave it waiting for the worker,
-  delaying SQLite cleanup and release of the database lock. As documented in
-  [ownership and interruption](docs/design.md#ownership-and-interruption), socket
-  timeouts do not impose an overall establishment deadline. Provide optional
-  cancellation or an enforceable deadline covering DNS resolution, TCP setup,
-  implicit TLS negotiation, and greeting reception. Preserve TLS certificate
-  and hostname verification and deterministic cleanup of partially established
-  connections.
-
 - [ ] **Deferred: consolidate selection-state mutations.** Revisit when next
   changing selection behavior. Several paths in `src/nntp/_connection.py`
   clear the selected group and reset the article cursor together. A small
