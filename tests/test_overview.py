@@ -20,6 +20,29 @@ OVERVIEW_FIELDS = (
 OVERVIEW_FORMAT = OverviewFormat(OVERVIEW_FIELDS)
 
 
+def test_overview_descriptor_preparation_failure_precedes_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Descriptor(str):
+        def lower(self) -> str:
+            raise RuntimeError("synthetic descriptor preparation failure")
+
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n",
+        b"211 1 10 10 example.group\r\n",
+        b"223 10 <article@example>\r\n",
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        overview_format = OverviewFormat(OVERVIEW_FIELDS + (Descriptor("Xref:full"),))
+        with pytest.raises(RuntimeError, match="synthetic descriptor preparation failure"):
+            connection.overview(10, overview_format)
+        assert not connection.closed
+        assert connection.stat(10)[0].code == 223
+    assert scripted.sent == b"GROUP example.group\r\nSTAT 10\r\n"
+
+
 def encode_overview_format(fields: tuple[str, ...]) -> bytes:
     return b"\r\n".join(field.encode("ascii") for field in fields) + b"\r\n"
 

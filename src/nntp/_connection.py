@@ -168,6 +168,9 @@ class ArticleContent(Iterator[bytes]):
         try:
             connection._check_aborted()
             line = next(self._lines)
+            result = line + b"\r\n"
+            with connection._completion():
+                return result
         except StopIteration:
             with connection._completion():
                 self._complete = True
@@ -178,9 +181,6 @@ class ArticleContent(Iterator[bytes]):
         except BaseException as exc:
             connection._close_after_failure(exc)
             raise
-        result = line + b"\r\n"
-        with connection._completion():
-            return result
 
     def close(self) -> None:
         """Finish ownership; abandoning unread framing closes the connection."""
@@ -730,6 +730,14 @@ class Connection:
         _validate_overview_format(overview_format, allow_value_only=legacy_xover)
 
         argument, target = _prepare_overview_target(target)
+        additional_descriptors: dict[str, str] = {}
+        value_only_fields: dict[int, str] = {}
+        for index, field in enumerate(overview_format.fields[7:]):
+            if legacy_xover and field.endswith(":"):
+                value_only_fields[index] = field
+            else:
+                additional_descriptors[field.lower()] = field
+
         response = self._command(keyword, argument)
         if response.code != 224:
             self._require_failure_response(response, keyword)
@@ -745,18 +753,11 @@ class Connection:
         if sock is None:  # pragma: no cover - a 224 response cannot close it.
             raise ConnectionError("connection is closed")
 
-        records: list[OverviewRecord] = []
-        additional_descriptors: dict[str, str] = {}
-        value_only_fields: dict[int, str] = {}
-        for index, field in enumerate(overview_format.fields[7:]):
-            if legacy_xover and field.endswith(":"):
-                value_only_fields[index] = field
-            else:
-                additional_descriptors[field.lower()] = field
-        record: OverviewRecord | None
-        previous_number: int | None = None
-        parse_error: ProtocolError | None = None
         try:
+            records: list[OverviewRecord] = []
+            record: OverviewRecord | None
+            previous_number: int | None = None
+            parse_error: ProtocolError | None = None
             # RFC 3977 section 8.3 permits large ranges. Parse each logical
             # line as it arrives so the raw block is not buffered as well as
             # the returned records. Framing is still consumed after a bad
@@ -1082,17 +1083,23 @@ class Connection:
         response, identity = self._article_status_command(
             keyword, success_code, target
         )
-        if identity is None:
-            with self._completion():
-                return response, None, None
+        try:
+            if identity is None:
+                with self._completion():
+                    return response, None, None
 
-        sock = self._socket
-        if sock is None:  # pragma: no cover - success cannot close the socket.
-            raise ConnectionError("connection is closed")
-        content = ArticleContent(self, sock, max_line_octets)
-        with self._completion():
-            self._article_content = content
-            return response, identity, content
+            sock = self._socket
+            if sock is None:  # pragma: no cover - success cannot close the socket.
+                raise ConnectionError("connection is closed")
+            content = ArticleContent(self, sock, max_line_octets)
+            with self._completion():
+                self._article_content = content
+                return response, identity, content
+        except BaseException as exc:
+            # A successful article status leaves the block unread until the
+            # content iterator takes ownership (RFC 3977 section 3.1.1).
+            self._close_after_failure(exc)
+            raise
 
     def _article_status_command(
         self, keyword: str, success_code: int, target: int | str | None
@@ -1149,18 +1156,17 @@ class Connection:
                 raise ProtocolError(
                     f"{keyword} response returned an article number without a group"
                 )
-        except ProtocolError as exc:
+            # RFC 3977 section 6.2.1: numeric forms change the current article;
+            # Message-ID forms never do, even when the server returns a number.
+            with self._completion():
+                if requested_message_id is None:
+                    self._confirm_current_article(identity)
+                return response, identity
+        except BaseException as exc:
             # An invalid success leaves selection uncertain, and a multiline
             # success leaves unread framing.
             self._close_after_failure(exc)
             raise
-
-        # RFC 3977 section 6.2.1: numeric forms change the current article;
-        # Message-ID forms never do, even when the server returns a number.
-        with self._completion():
-            if requested_message_id is None:
-                self._confirm_current_article(identity)
-            return response, identity
 
     def _navigate_article(
         self, keyword: str, *, forward: bool

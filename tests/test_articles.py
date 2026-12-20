@@ -4,8 +4,72 @@ import tracemalloc
 
 import pytest
 
+import nntp._connection as connection_module
 from nntp import ArticleContent, ArticleIdentity, ProtocolError, StatusResponse, connect
 from tests._socket_helpers import assert_received_exact, use_scripted_socket
+
+
+@pytest.mark.parametrize("boundary", ["identity", "construction"])
+def test_article_setup_interruption_invalidates_unread_response(
+    monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n",
+        b"211 1 10 10 example.group\r\n",
+        b"220 10 <article@example>\r\n223 99 <body-data@example>\r\n.\r\n",
+    )
+    connection = connect("news.example")
+    connection.group("example.group")
+    interruption = KeyboardInterrupt("synthetic article setup interruption")
+
+    def interrupt(*args, **kwargs):
+        raise interruption
+
+    if boundary == "identity":
+        monkeypatch.setattr(connection_module, "_parse_article_identity", interrupt)
+    else:
+        monkeypatch.setattr(ArticleContent, "__init__", interrupt)
+
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            connection.article(10)
+        assert caught.value is interruption
+        assert connection.closed and scripted.closed
+        assert connection.current_article is None
+        with pytest.raises(ConnectionError):
+            connection.stat(99)
+        assert scripted.sent == b"GROUP example.group\r\nARTICLE 10\r\n"
+    finally:
+        connection.close()
+
+
+def test_article_line_publication_interruption_invalidates_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n",
+        b"211 1 10 10 example.group\r\n",
+        b"220 10 <article@example>\r\nfirst\r\nsecond\r\n.\r\n",
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        _, _, content = connection.article(10)
+        assert content is not None
+        interruption = KeyboardInterrupt("synthetic line publication interruption")
+
+        def interrupt():
+            raise interruption
+
+        with monkeypatch.context() as patch:
+            patch.setattr(connection, "_completion", interrupt)
+            with pytest.raises(KeyboardInterrupt) as caught:
+                next(content)
+        assert caught.value is interruption
+        assert connection.closed and scripted.closed
+        with pytest.raises(ConnectionError):
+            next(content)
 
 
 def test_stat_current_article_returns_identity_and_confirms_current_state(
