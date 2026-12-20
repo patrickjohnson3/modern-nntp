@@ -33,6 +33,10 @@ def test_connect_accepts_service_available_greeting(
     assert connection.greeting == StatusResponse(code, line[4:-2])
     assert connection.greeting_allows_posting is greeting_allows_posting
     assert connection.closed is False
+    # Pin the documented default policy; limit enforcement is exercised with
+    # smaller budgets in the multiline tests.
+    assert connection._max_response_lines == 100_000
+    assert connection._max_response_octets == 64 * 1024 * 1024
     assert client.fileno() != -1
     connection.close()
 

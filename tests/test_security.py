@@ -186,6 +186,8 @@ def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
     assert connection.greeting == StatusResponse(200, b"implicit TLS ready")
     assert connection.greeting_allows_posting is True
     assert connection.authenticate("test-user").code == 281
+    assert connection._max_response_lines == 100_000
+    assert connection._max_response_octets == 64 * 1024 * 1024
     assert connection.closed is False
     connection.close()
     thread.join(timeout=TEST_SOCKET_TIMEOUT)
