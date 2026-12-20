@@ -44,9 +44,11 @@ def _shutdown_peer(peer: socket.socket) -> None:
         pass
 
 
-def _pause_after_status(monkeypatch: pytest.MonkeyPatch, code: int) -> Pause:
+def _pause_after_status(
+    monkeypatch: pytest.MonkeyPatch, target: object, method: str, code: int
+) -> Pause:
     pause = Pause()
-    receive_status = connection_module._receive_status_response
+    receive_status = getattr(target, method)
 
     def receive(*args, **kwargs) -> StatusResponse:
         response = receive_status(*args, **kwargs)
@@ -54,7 +56,7 @@ def _pause_after_status(monkeypatch: pytest.MonkeyPatch, code: int) -> Pause:
             pause()
         return response
 
-    monkeypatch.setattr(connection_module, "_receive_status_response", receive)
+    monkeypatch.setattr(target, method, receive)
     return pause
 
 
@@ -78,7 +80,9 @@ def test_abort_after_user_reply_does_not_send_pass_or_publish_authentication(
     client, peer = socket_pair
     peer.sendall(b"200 ready\r\n")
     connection = connect("news.example")
-    pause = _pause_after_status(monkeypatch, response_code)
+    # Pause after the shared command path has accepted the response, so the
+    # authentication transition itself must observe the subsequent abort.
+    pause = _pause_after_status(monkeypatch, connection, "_send_command_line", response_code)
     aborter = None
     worker = Worker(
         lambda: connection.authenticate(
@@ -113,7 +117,7 @@ def test_abort_after_pass_success_cannot_publish_authenticated_session(
     client, peer = socket_pair
     peer.sendall(b"200 ready\r\n")
     connection = connect("news.example")
-    pause = _pause_after_status(monkeypatch, 281)
+    pause = _pause_after_status(monkeypatch, connection, "_send_command_line", 281)
     aborter = None
     worker = Worker(
         lambda: connection.authenticate(
@@ -154,9 +158,11 @@ def test_abort_post_preserves_transmission_uncertainty(
     peer.sendall(b"200 ready\r\n")
     connection = connect("news.example")
     pause = None
-    if stage in ("continuation", "completed"):
+    if stage == "continuation":
+        pause = _pause_after_status(monkeypatch, connection, "_send_command_line", 340)
+    elif stage == "completed":
         pause = _pause_after_status(
-            monkeypatch, 340 if stage == "continuation" else 240
+            monkeypatch, connection_module, "_receive_status_response", 240
         )
     aborter = None
     worker = Worker(lambda: connection.post(ARTICLE))
