@@ -1,11 +1,15 @@
 import socket
+import tracemalloc
 from collections.abc import Callable
 
 import pytest
 
+import nntp._connection as connection_module
 from nntp import (
+    ActiveGroup,
     Connection,
     OverviewFormat,
+    OverviewRecord,
     ResponseLimitError,
     StatusResponse,
     connect,
@@ -24,6 +28,54 @@ OVERVIEW_FORMAT = OverviewFormat(
         ":lines",
     )
 )
+
+
+@pytest.mark.parametrize("kind", ["capabilities", "active", "overview"])
+def test_empty_separator_runs_do_not_amplify_parser_allocations(kind: str) -> None:
+    # Measure the parser, excluding the already allocated wire bytes. A long
+    # run of legal delimiters represents a small result in all three formats.
+    # Keep the allowance proportional to the input and wide enough for whole
+    # line copies; allocating a pointer for every empty token exceeds it.
+    size = 1024 * 1024
+    if kind == "capabilities":
+        wire = b"VERSION" + b" \t" * (size // 2) + b"2\r\n"
+        parse = connection_module._parse_capability_list
+        arguments = (wire,)
+        expected = {"VERSION": ("2",)}
+    elif kind == "active":
+        wire = b"example.group" + b" " * size + b"1 1 y"
+        parse = connection_module._parse_active_group
+        arguments = (wire,)
+        expected = ActiveGroup("example.group", 1, 1, "y")
+    else:
+        wire = (
+            b"1\tSubject\tFrom\tDate\t<article@example>\t\t42\t1\t"
+            b"reply@example\t\tXref: news.example example.group:1"
+            + b"\t" * size + b"X-After: value\t\t"
+        )
+        parse = connection_module._parse_overview_record
+        arguments = (wire, {"xref:full": "Xref:FULL"}, {0: "Reply-To:", 1: "X-Note:"})
+        expected = OverviewRecord(
+            1, b"Subject", b"From", b"Date", b"<article@example>", b"", 42, 1,
+            (("Reply-To:", b"reply@example"),
+             ("Xref:FULL", b"Xref: news.example example.group:1"),
+             ("X-After:full", b"X-After: value")),
+        )
+
+    already_tracing = tracemalloc.is_tracing()
+    if not already_tracing:
+        tracemalloc.start()
+    try:
+        baseline = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        result = parse(*arguments)
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
+
+    assert result == expected
+    assert peak < 4 * len(wire)
 
 
 def begin_multiline(

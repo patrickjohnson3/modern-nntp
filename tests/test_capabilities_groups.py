@@ -129,6 +129,8 @@ def test_capabilities_rejects_empty_list_without_losing_framing(
         (b"READER ", "trailing whitespace"),
         (b"XUTF8 \xff", "argument has invalid syntax"),
         (b"XEMPTY\t", "trailing whitespace"),
+        (b"LIST ACTIVE\vNEWSGROUPS", "argument has invalid syntax"),
+        (b"LIST ACTIVE\fNEWSGROUPS", "argument has invalid syntax"),
         (b"XBOM before\xef\xbb\xbfafter", "argument has invalid syntax"),
         (b"", "empty line"),
     ],
@@ -543,6 +545,8 @@ def test_list_active_rejects_malformed_article_numbers(
         (b" example.group 1 1 y", "invalid field separation"),
         (b"example.group 1 1 y ", "invalid field separation"),
         (b"example.group\t1\t1\ty", "separated by spaces"),
+        (b"example.group 1\v1 y", "four fields"),
+        (b"example.group 1\f1 y", "four fields"),
         (b"", "invalid field separation"),
     ],
 )

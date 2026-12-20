@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import socket
 import ssl
 from collections.abc import Callable, Iterator, Sequence
@@ -1656,11 +1657,9 @@ def _parse_capability_list(body: bytes) -> dict[str, tuple[str, ...]]:
         if line[-1] in (0x20, 0x09):
             raise ProtocolError("capability line has trailing whitespace")
 
-        tokens = tuple(
-            token for token in line.replace(b"\t", b" ").split(b" ") if token
-        )
-        label = tokens[0]
-        arguments = tokens[1:]
+        # Coalesce runs of the two allowed separators without allocating an
+        # empty token for each space or tab (RFC 3977 section 3.3.1).
+        label, *arguments = re.split(rb"[ \t]+", line)
         if not _is_keyword(label):
             raise ProtocolError("capability label has invalid syntax")
         if any(not _is_token(argument) for argument in arguments):
@@ -1693,7 +1692,7 @@ def _parse_active_group(line: bytes) -> ActiveGroup:
     if b"\t" in line:
         raise ProtocolError("active-list fields must be separated by spaces")
 
-    fields = tuple(field for field in line.split(b" ") if field)
+    fields = re.split(rb" +", line, maxsplit=4)
     if len(fields) != 4:
         raise ProtocolError("active-list line must contain four fields")
     name, high_octets, low_octets, status = fields
@@ -1819,7 +1818,7 @@ def _parse_overview_record(
 ) -> OverviewRecord:
     # RFC 3977 section 8.3 and verified erratum 1932 require all seven
     # mandatory fields after the article number, even when their values are empty.
-    values = line.split(b"\t")
+    values = line.split(b"\t", 8)
     if len(values) < 8:
         raise ProtocolError("overview record is missing mandatory fields")
 
@@ -1831,14 +1830,20 @@ def _parse_overview_record(
     # OVER fields identify themselves. Only bare legacy XOVER columns use the
     # advertised position (RFC 2980 sections 2.1.7 and 2.8).
     additional = []
-    for index, value in enumerate(values[8:]):
-        if not value:
-            continue
-        descriptor = value_only_fields.get(index)
-        if descriptor is None:
-            descriptor = _parse_overview_additional_descriptor(value)
-            descriptor = additional_descriptors.get(descriptor.lower(), descriptor)
-        additional.append((descriptor, value))
+    if len(values) == 9:
+        # Visit only nonempty optional fields, advancing the positional index
+        # across runs of tabs for legacy value-only XOVER columns.
+        index = 0
+        previous_end = 0
+        for match in re.finditer(rb"[^\t]+", values[8]):
+            index += match.start() - previous_end
+            previous_end = match.end()
+            value = match.group()
+            descriptor = value_only_fields.get(index)
+            if descriptor is None:
+                descriptor = _parse_overview_additional_descriptor(value)
+                descriptor = additional_descriptors.get(descriptor.lower(), descriptor)
+            additional.append((descriptor, value))
 
     return OverviewRecord(
         article_number=article_number,
@@ -2126,7 +2131,7 @@ def _is_token(token: bytes) -> bool:
     return True
 
 
-def _are_version_arguments(arguments: tuple[bytes, ...]) -> bool:
+def _are_version_arguments(arguments: list[bytes]) -> bool:
     return bool(arguments) and all(
         1 <= len(argument) <= 6
         and argument[0] != 0x30
