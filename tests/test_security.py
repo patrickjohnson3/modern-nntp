@@ -2,7 +2,6 @@ import socket
 import ssl
 import threading
 import traceback
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -154,32 +153,9 @@ def empty_default_trust(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def recorded_tls_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[tuple[ssl.SSLContext, list[ssl.SSLSocket]]]:
-    context = trusted_test_context()
-    wrapped: list[ssl.SSLSocket] = []
-    original_wrap = context.wrap_socket
-
-    def wrap_socket(
-        sock: socket.socket,
-        *,
-        server_hostname: str,
-        do_handshake_on_connect: bool = True,
-    ) -> ssl.SSLSocket:
-        tls_sock = original_wrap(
-            sock,
-            server_hostname=server_hostname,
-            do_handshake_on_connect=do_handshake_on_connect,
-        )
-        wrapped.append(tls_sock)
-        return tls_sock
-
-    monkeypatch.setattr(context, "wrap_socket", wrap_socket)
-    try:
-        yield context, wrapped
-    finally:
-        for tls_sock in wrapped:
-            tls_sock.close()
+    recorded_client_tls_sockets: list[ssl.SSLSocket],
+) -> tuple[ssl.SSLContext, list[ssl.SSLSocket]]:
+    return trusted_test_context(), recorded_client_tls_sockets
 
 
 def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
@@ -529,6 +505,7 @@ def test_starttls_upgrades_connection_resets_state_and_remains_usable(
 def test_starttls_default_context_verifies_certificates(
     socket_pair: tuple[socket.socket, socket.socket],
     monkeypatch: pytest.MonkeyPatch,
+    recorded_client_tls_sockets: list[ssl.SSLSocket],
 ) -> None:
     client, server = socket_pair
     server.sendall(b"200 server ready\r\n")
@@ -554,6 +531,8 @@ def test_starttls_default_context_verifies_certificates(
     assert contexts[0].check_hostname is True
     assert connection.closed is True
     assert client.fileno() == -1
+    assert len(recorded_client_tls_sockets) == 1
+    assert recorded_client_tls_sockets[0].fileno() == -1
     assert connection.selected_group is None
     assert connection.current_article is None
     with pytest.raises(ConnectionError, match="connection is closed"):
@@ -567,8 +546,10 @@ def test_starttls_default_context_verifies_certificates(
 def test_starttls_verifies_original_connection_hostname(
     socket_pair: tuple[socket.socket, socket.socket],
     monkeypatch: pytest.MonkeyPatch,
+    recorded_tls_context: tuple[ssl.SSLContext, list[ssl.SSLSocket]],
 ) -> None:
     client, server = socket_pair
+    context, wrapped = recorded_tls_context
 
     def create_connection(
         address: tuple[str, int], timeout: float | None = None
@@ -583,9 +564,11 @@ def test_starttls_verifies_original_connection_hostname(
     thread, received, server_names, _errors = start_tls_peer(server, None)
 
     with pytest.raises(ssl.SSLCertVerificationError):
-        connection.starttls(trusted_test_context())
+        connection.starttls(context)
 
     assert client.fileno() == -1
+    assert len(wrapped) == 1
+    assert wrapped[0].fileno() == -1
     with pytest.raises(ConnectionError, match="connection is closed"):
         connection._command("DATE")
     thread.join(timeout=TEST_SOCKET_TIMEOUT)

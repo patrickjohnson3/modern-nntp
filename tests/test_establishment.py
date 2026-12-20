@@ -394,6 +394,7 @@ def test_deadline_tls_still_rejects_invalid_server_identity(
     tls_peer_context: ssl.SSLContext,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    recorded_client_tls_sockets: list[ssl.SSLSocket],
     wrong_hostname: bool,
 ) -> None:
     host = "wrong.example" if wrong_hostname else "news.example"
@@ -412,3 +413,5 @@ def test_deadline_tls_still_rejects_invalid_server_identity(
         with pytest.raises(OSError):
             tls_peer_context.wrap_socket(peer, server_side=True)
         assert isinstance(worker.error(), ssl.SSLCertVerificationError)
+        assert len(recorded_client_tls_sockets) == 1
+        assert recorded_client_tls_sockets[0].fileno() == -1
