@@ -172,6 +172,7 @@ def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
         address: tuple[str, int], timeout: float | None = None
     ) -> socket.socket:
         addresses.append((address, timeout))
+        client.settimeout(timeout)
         return client
 
     monkeypatch.setattr(connection_module.socket, "create_connection", create_connection)
@@ -188,6 +189,8 @@ def test_connect_tls_negotiates_before_greeting_uses_sni_and_preserves_timeout(
     assert connection.authenticate("test-user").code == 281
     assert connection._max_response_lines == 100_000
     assert connection._max_response_octets == 64 * 1024 * 1024
+    assert isinstance(connection._socket, ssl.SSLSocket)
+    assert connection._socket.gettimeout() == 4.5
     assert connection.closed is False
     connection.close()
     thread.join(timeout=TEST_SOCKET_TIMEOUT)
