@@ -164,19 +164,22 @@ ownership and failure model and is not implied by this method.
 The connection records a current `ArticleIdentity` only after a successful
 numeric or implicit-current article command returns both its number and
 Message-ID. Selecting a group clears that confirmed identity because `GROUP`
-does not return a Message-ID; `None` therefore means unknown or invalid rather
-than asserting that the server has no current article.
-An implicit-current success must match the confirmed current number when it
-is known (RFC 3977 Section 6.2.1.2). A mismatch closes the connection before any
-content is exposed because the session's selection can no longer be trusted.
+does not return a Message-ID. A nonzero estimate establishes the reported
+low water mark as a provisional current number under RFC 3977 Section 6.1.1.
+An empty group can also have a nonzero estimate, so the server may still
+return `420` to invalidate the cursor. A `None` identity means unknown or invalid.
+An implicit-current success must match the current number and the cursor must
+be valid (RFC 3977 Section 6.2.1.2). A contradiction closes the connection
+before content is exposed because session selection can no longer be trusted.
 
 `NEXT` and `LAST` reuse `ArticleIdentity` and the single-line command path.
 They may be sent after a successful non-empty `GROUP` even while the local
 identity is unknown, because `GROUP` sets the server's current article without
 returning its Message-ID. A successful navigation response replaces the local
 identity only after its complete `223` arguments have been validated. The
-server chooses the next or previous existing article; the client performs no
-article-number arithmetic.
+server chooses the next or previous existing article; the client checks the
+direction of movement and the reported low water mark without imposing an
+upper bound that could exclude newly arrived articles.
 An implicit article retrieval rejected with `423` clears the known identity
 but preserves the navigation cursor: the article can disappear while its
 number remains current. The client retains that number when known and uses it

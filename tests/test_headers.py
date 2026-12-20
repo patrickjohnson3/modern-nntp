@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from nntp import ArticleIdentity, HeaderValue, ProtocolError, StatusResponse, connect
-from tests._socket_helpers import assert_received_exact
+from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
 
 def test_hdr_parses_range_values_as_bytes_and_preserves_state(
@@ -189,6 +189,31 @@ def test_hdr_current_article_uses_confirmed_group_current_state(
     assert values == (HeaderValue(42, b"123"),)
     connection.close()
     assert_received_exact(server, b"GROUP example.group\r\nHDR :bytes\r\n")
+
+
+@pytest.mark.parametrize(("method_name", "code"), [("hdr", 225), ("xhdr", 221)])
+def test_header_current_after_group_rejects_wrong_article(
+    monkeypatch: pytest.MonkeyPatch, method_name: str, code: int,
+) -> None:
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n",
+        b"211 3 10 30 example.group\r\n",
+        f"{code} headers follow\r\n17 wrong article\r\n.\r\n".encode(),
+        b"223 10 <first@example>\r\n",
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        selected = connection.selected_group
+        with pytest.raises(ProtocolError, match="article number is outside the request"):
+            getattr(connection, method_name)("Subject")
+        assert not connection.closed
+        assert connection.current_article is None
+        assert connection.selected_group == selected
+        assert connection.stat()[1] == ArticleIdentity(10, "<first@example>")
+    assert scripted.sent == (
+        b"GROUP example.group\r\n" + method_name.upper().encode() + b" Subject\r\nSTAT\r\n"
+    )
 
 
 @pytest.mark.parametrize(

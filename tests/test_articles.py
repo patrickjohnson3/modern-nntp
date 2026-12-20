@@ -279,6 +279,63 @@ def test_article_current_success_for_wrong_article_invalidates_session(
     )
 
 
+@pytest.mark.parametrize(
+    ("method_name", "success_code"),
+    [("article", 220), ("head", 221), ("body", 222), ("stat", 223)],
+)
+@pytest.mark.parametrize("invalidated", [False, True], ids=["group", "after-420"])
+def test_initial_current_article_success_must_agree_with_group_cursor(
+    monkeypatch: pytest.MonkeyPatch, method_name: str, success_code: int,
+    invalidated: bool,
+) -> None:
+    # RFC 3977 6.1.1 selects the first article; 420 confirms an invalid
+    # cursor. Neither permits an implicit success for a different article.
+    body = b"unread content\r\n.\r\n" if method_name != "stat" else b""
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n",
+        b"211 3 10 30 example.group\r\n"
+        + (b"420 current article invalid\r\n" if invalidated else b""),
+        f"{success_code} 17 <other@example>\r\n".encode() + body,
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        assert connection.current_article is None
+        if invalidated:
+            assert connection.stat() == (StatusResponse(420, b"current article invalid"), None)
+        with pytest.raises(ProtocolError, match="current article"):
+            getattr(connection, method_name)()
+        assert connection.closed and scripted.closed
+        assert connection.current_article is None
+        assert connection.selected_group is None
+    assert scripted.sent == (
+        b"GROUP example.group\r\n" + (b"STAT\r\n" if invalidated else b"")
+        + method_name.upper().encode() + b"\r\n"
+    )
+
+
+@pytest.mark.parametrize(("method_name", "number"), [("next", 10), ("next", 9), ("last", 9)])
+def test_navigation_success_must_respect_group_cursor_and_low_water_mark(
+    monkeypatch: pytest.MonkeyPatch, method_name: str, number: int,
+) -> None:
+    # RFC 3977 6.1.3 and 6.1.4: NEXT must advance; no previous article
+    # can exist below the low water mark reported at group selection.
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n",
+        b"211 3 10 30 example.group\r\n",
+        f"223 {number} <other@example>\r\n".encode(),
+    )
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        with pytest.raises(ProtocolError):
+            getattr(connection, method_name)()
+        assert connection.closed and scripted.closed
+        assert connection.current_article is None
+        assert connection.selected_group is None
+    assert scripted.sent == b"GROUP example.group\r\n" + method_name.upper().encode() + b"\r\n"
+
+
 def test_successful_group_selection_clears_a_confirmed_current_article(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:

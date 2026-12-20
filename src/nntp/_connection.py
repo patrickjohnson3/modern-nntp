@@ -610,9 +610,12 @@ class Connection:
 
         with self._completion():
             self._selected_group = selection
-            # An empty group can report a nonzero estimate. Let the server
-            # resolve the cursor when GROUP has not confirmed its number.
+            # RFC 3977 section 6.1.1 sets the cursor to the first article.
+            # A nonzero estimate can also describe an empty group, so keep
+            # the reported low mark provisional and accept a subsequent 420.
             self._reset_current_article(cursor_valid=selection.estimated_count != 0)
+            if self._current_article_valid:
+                self._current_article_number = selection.low
             return response, selection
 
     def article(
@@ -1132,6 +1135,10 @@ class Connection:
                 raise ProtocolError(
                     f"{keyword} response article number does not match the request"
                 )
+            if target is None and not self._current_article_valid:
+                raise ProtocolError(
+                    f"{keyword} response reports success without a valid current article"
+                )
             if (
                 target is None
                 and self._current_article_number is not None
@@ -1209,6 +1216,12 @@ class Connection:
             ):
                 raise ProtocolError(
                     f"{keyword} response article number moved in the wrong direction"
+                )
+            # RFC 3977 sections 6.1.1.2 and 6.1.3.2: the reported low mark
+            # cannot decrease, and no previous article exists below it.
+            if identity.article_number < selection.low:
+                raise ProtocolError(
+                    f"{keyword} response article number is below the reported low water mark"
                 )
         except ProtocolError as exc:
             # RFC 3977 sections 6.1.3 and 6.1.4 say a valid 223 changes
