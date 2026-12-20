@@ -31,10 +31,6 @@
   Failure tests should target the relevant protocol write rather than depend on
   an incidental send-call count. Measure the benefit before adding batching policy.
 
-- [x] **Validate Python 3.15 support.** CPython 3.15.2 passed the canonical
-  checks and the source archive tests against the installed wheel on Linux.
-  The CI matrix now targets 3.15 as its newest version.
-
 - [ ] **Review Python 3.10 support in May 2027.** The November 2026 review kept
   the 3.10 minimum after upstream support ended on October 1, 2026
   ([PEP 619](https://peps.python.org/pep-0619/)). Ubuntu 22.04 maintains its
