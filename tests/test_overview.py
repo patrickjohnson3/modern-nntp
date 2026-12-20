@@ -271,6 +271,42 @@ def test_overview_discovers_format_then_parses_multiple_range_records(
     )
 
 
+def test_overview_parses_records_before_receiving_complete_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = b"10\tFirst\tFrom\tDate\t<10@example>\t\t10\t1"
+    second = b"11\tSecond\tFrom\tDate\t<11@example>\t\t20\t2"
+    remaining = second + b"\r\n.\r\n205 closing\r\n"
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n211 2 10 11 example.group\r\n224 overview follows\r\n"
+        + first + b"\r\n",
+        remaining,
+    )
+    parse_record = connection_module._parse_overview_record
+    parsed_lines: list[bytes] = []
+
+    def observe_parse(line: bytes, *args, **kwargs) -> OverviewRecord:
+        if not parsed_lines:
+            assert scripted._chunks == [remaining]
+        parsed_lines.append(line)
+        return parse_record(line, *args, **kwargs)
+
+    monkeypatch.setattr(connection_module, "_parse_overview_record", observe_parse)
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        response, records = connection.overview((10, 11), OVERVIEW_FORMAT)
+
+        assert response == StatusResponse(224, b"overview follows")
+        assert records == (
+            OverviewRecord(10, b"First", b"From", b"Date", b"<10@example>", b"", 10, 1, ()),
+            OverviewRecord(11, b"Second", b"From", b"Date", b"<11@example>", b"", 20, 2, ()),
+        )
+        assert parsed_lines == [first, second]
+        assert connection.quit().code == 205
+    assert scripted.sent == b"GROUP example.group\r\nOVER 10-11\r\nQUIT\r\n"
+
+
 def test_overview_sends_single_article_number(
     socket_pair: tuple[socket.socket, socket.socket],
 ) -> None:

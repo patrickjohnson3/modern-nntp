@@ -2,6 +2,7 @@ import socket
 
 import pytest
 
+import nntp._connection as connection_module
 from nntp import ArticleIdentity, HeaderValue, ProtocolError, StatusResponse, connect
 from tests._socket_helpers import assert_received_exact, use_scripted_socket
 
@@ -43,6 +44,39 @@ def test_hdr_parses_range_values_as_bytes_and_preserves_state(
         server,
         b"GROUP example.group\r\nSTAT 10\r\nHDR Newsgroups 10-12\r\n",
     )
+
+
+def test_hdr_parses_values_before_receiving_complete_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = b"10 first"
+    second = b"11 second"
+    remaining = second + b"\r\n.\r\n205 closing\r\n"
+    scripted = use_scripted_socket(
+        monkeypatch,
+        b"200 ready\r\n211 2 10 11 example.group\r\n225 headers follow\r\n"
+        + first + b"\r\n",
+        remaining,
+    )
+    parse_value = connection_module._parse_header_value
+    parsed_lines: list[bytes] = []
+
+    def observe_parse(line: bytes, **kwargs) -> HeaderValue:
+        if not parsed_lines:
+            assert scripted._chunks == [remaining]
+        parsed_lines.append(line)
+        return parse_value(line, **kwargs)
+
+    monkeypatch.setattr(connection_module, "_parse_header_value", observe_parse)
+    with connect("news.example") as connection:
+        connection.group("example.group")
+        response, values = connection.hdr("Subject", (10, 11))
+
+        assert response == StatusResponse(225, b"headers follow")
+        assert values == (HeaderValue(10, b"first"), HeaderValue(11, b"second"))
+        assert parsed_lines == [first, second]
+        assert connection.quit().code == 205
+    assert scripted.sent == b"GROUP example.group\r\nHDR Subject 10-11\r\nQUIT\r\n"
 
 
 @pytest.mark.parametrize(
