@@ -49,3 +49,24 @@
    exact framing, and the [POST failure boundary](docs/protocol.md#post-failure-boundary).
    Failure tests should target the relevant protocol write rather than depend on
    an incidental send-call count. Measure the benefit before adding batching policy.
+
+6. **Comparative NNTP protocol audit against Scout.** Compare this library with
+   [Scout's NNTP implementation](https://github.com/yodabytz/Scout/tree/main/src/nntp).
+   Record exact revisions and evaluate both against RFC 3977, RFC 4642, RFC 4643,
+   RFC 8143, and other applicable standards. Distinguish mandatory behavior,
+   optional extensions, and deliberate scope exclusions.
+   - Review command negotiation, authentication, TLS verification, response
+     codes, multiline framing, dot-stuffing, and protocol state transitions.
+   - Exercise malformed, truncated, oversized, fragmented, and unexpected
+     responses, timeouts, and disconnects using deterministic local scripted
+     servers.
+   - Compare connection recovery, session/group state restoration, retry
+     boundaries, and queued requests where applicable. Distinguish library
+     guarantees from application-owned recovery policy.
+   - Verify POST framing, rejection, final `240` acceptance, ambiguous delivery,
+     and retry safety before and after article transmission.
+   - Record RFC sections, source locations, reproducible tests, severity, and
+     actionable findings; track justified fixes in the owning repository.
+     Do not copy Scout code or send unsolicited live posts. Coordinate
+     application-level findings with the
+     [Usenet1 backlog](https://github.com/patrickjohnson3/usenet1_client/blob/master/TODO.md).
